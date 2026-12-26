@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Hausabrechnung</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.26.4/babel.min.js"></script>
+<style type="text/tailwindcss">
+  body{ @apply bg-slate-100 text-slate-900 text-[17px]; -webkit-tap-highlight-color:transparent; padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom) }
+  input,select{ @apply w-full min-h-[52px] rounded-lg border border-slate-400 bg-white px-3 text-[17px] }
+  .btn{ @apply min-h-[52px] rounded-lg px-4 font-semibold bg-teal-800 text-white active:bg-teal-950 }
+  .sec{ @apply min-h-[48px] rounded-lg px-4 font-semibold border border-slate-400 bg-white active:bg-slate-200 }
+  .box{ @apply bg-white rounded-xl border border-slate-300 p-4 mb-4 }
+  .row{ @apply flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 py-3 }
+  h2{ @apply text-xl font-bold mb-3 }
+  .warn{ @apply bg-amber-100 text-amber-950 rounded-lg p-3 my-2 }
+  @media print{ @page{size:A4;margin:15mm} nav,header,button{display:none!important} body{background:#fff} }
+</style>
+</head>
+<body>
+<div id="root" style="padding:24px">Die App wird geladen. Bleibt dieser Text stehen, fehlt die Internetverbindung, oder die Datei ist nur in der Vorschau der Dateien-App geöffnet.</div>
+<script type="text/babel" data-presets="react">
+const {useState,useEffect}=React;
+const STORES=['settings','units','prices','points','meters','readings','files','costs','statements'];
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+const today=()=>{const d=new Date();return new Date(d-d.getTimezoneOffset()*60000).toISOString().slice(0,10)};
+const de=d=>d?d.split('-').reverse().join('.'):'–';
+const fmt=n=>n==null?'–':Number(n).toLocaleString('de-DE',{maximumFractionDigits:2,minimumFractionDigits:2});
+const parse=s=>{s=String(s??'').trim();if(!s)return null;if(s.includes(','))s=s.replace(/\./g,'').replace(',','.');return Number(s)};
+
+/* IndexedDB: ein Object Store je Datenart, Schlüssel "id" */
+let dbp;
+const openDB=()=>dbp||(dbp=new Promise((ok,no)=>{const r=indexedDB.open('hausabrechnung',1);
+  r.onupgradeneeded=()=>STORES.forEach(s=>r.result.createObjectStore(s,{keyPath:'id'}));
+  r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)}));
+async function tx(ops){const db=await openDB();return new Promise((ok,no)=>{const t=db.transaction(STORES,'readwrite');
+  ops.forEach(([a,s,v])=>{const o=t.objectStore(s);a==='put'?o.put(v):a==='del'?o.delete(v):o.clear()});
+  t.oncomplete=ok;t.onerror=t.onabort=()=>no(t.error)})}
+async function loadAll(){const db=await openDB();const out={};await Promise.all(STORES.map(s=>new Promise((ok,no)=>{
+  const r=db.transaction(s).objectStore(s).getAll();r.onsuccess=()=>{out[s]=r.result;ok()};r.onerror=()=>no(r.error)})));return out}
+
+const KINDS={heat:['Wärmemenge Heizung','kWh'],hot:['Wärmemenge Warmwasser','kWh'],cold:['Wasser kalt','m³'],warm:['Wasser warm','m³'],gas:['Gas','m³'],power:['Strom','kWh']};
+const ROLES={grid:'Hauptzähler (Netzbetreiber)',pv:'PV-Erzeugung / Energymanager',wallbox:'Wallbox-Zähler',common:'Allgemeinstrom',sub:'Wohnungs-Unterzähler'};
+const UNITS={'':'Ganzes Haus',we1:'WE 1',we2:'WE 2',we3:'WE 3 Praxis'};
+
+function seed(){
+  const unit=(id,name,owner,use,area,adv,biz)=>({id,name,owner,use,area,adv2023:adv,adv2024:adv,adv2025:adv,adv2026:adv,biz});
+  const pt=(name,kind,role='',unit='')=>({id:uid(),name,kind,role,unit});
+  return [
+    ['put','settings',{id:'main',kwp:14.19,battery:12,pvDate:'2023-08-29',emDate:'2023-12-18',wbDate:'2025-09-18',log:[]}],
+    ...[unit('we1','WE 1','Eigentümer 1','Privatwohnung, PV-Betreiber',95,250,'nein'),unit('we2','WE 2','Eigentümer 2','Privatwohnung',85,220,'nein'),unit('we3','WE 3','Eigentümer 1','Coaching-Praxis (freiberuflich)',45,120,'ja')].map(u=>['put','units',u]),
+    ...[[2023,32],[2024,30],[2025,29],[2026,28]].map(([y,ct])=>['put','prices',{id:'p'+y,from:y+'-01-01',ct,kind:'intern',sample:true,history:[]}]),
+    ...[pt('Netzanschluss','power','grid'),pt('PV-Erzeugung','power','pv'),pt('Wallbox','power','wallbox'),pt('Allgemeinstrom','power','common'),
+      pt('Strom WE 1','power','sub','we1'),pt('Strom WE 2','power','sub','we2'),pt('Strom WE 3','power','sub','we3'),
+      pt('Heizung','heat'),pt('Warmwasser','hot'),pt('Kaltwasser','cold'),pt('Gas','gas')].map(p=>['put','points',p])
+  ];
+}
+
+/* Generisches Formular: fields = [Schlüssel, Beschriftung, Typ, Optionen] */
+function Form({title,fields,init,onSave,onClose,note}){
+  const [v,setV]=useState(()=>Object.fromEntries(fields.map(([k,,t])=>[k,t==='num'&&init[k]!=null?String(init[k]).replace('.',','):init[k]??''])));
+  const [err,setErr]=useState('');
+  const submit=async()=>{const o={...init};
+    for(const [k,l,t] of fields){if(t==='num'){const n=parse(v[k]);if(n!=null&&(!isFinite(n)||n<0))return setErr(`${l}: Bitte eine Zahl ab 0 eingeben.`);o[k]=n}else o[k]=v[k].trim?v[k].trim():v[k]}
+    try{const e=await onSave(o);e?setErr(e):onClose()}catch(e){setErr('Speichern fehlgeschlagen: '+e?.message)}};
+  return <div className="fixed inset-0 z-20 bg-slate-900/60 overflow-y-auto p-3"><div className="box max-w-xl mx-auto my-4">
+    <h2>{title}</h2>{note&&<p className="mb-3">{note}</p>}
+    <div className="grid sm:grid-cols-2 gap-3">{fields.map(([k,l,t,opts])=><label key={k} className="block font-medium">{l}
+      {t==='sel'?<select value={v[k]} onChange={e=>setV({...v,[k]:e.target.value})}>{Object.entries(opts).map(([a,b])=><option key={a} value={a}>{b}</option>)}</select>
+      :<input type={t==='date'?'date':'text'} inputMode={t==='num'?'decimal':undefined} value={v[k]} onChange={e=>setV({...v,[k]:e.target.value})}/>}</label>)}</div>
+    {err&&<p className="warn" role="alert">{err}</p>}
+    <div className="flex gap-3 mt-4"><button className="btn flex-1" onClick={submit}>Speichern</button><button className="sec flex-1" onClick={onClose}>Abbrechen</button></div>
+  </div></div>;
+}
+
+/* Jahre, in denen ein ab "from" gültiger Preis wirkt */
+function years(prices,from,id){const next=prices.filter(p=>p.id!==id&&p.from>from).map(p=>p.from).sort()[0];
+  let end=+today().slice(0,4);if(next){const d=new Date(next+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-1);end=Math.min(end,d.getUTCFullYear())}
+  const r=[];for(let y=+from.slice(0,4);y<=end;y++)r.push(y);return r}
+
+function Master({data,run,open}){
+  const s=data.settings[0];const prices=[...data.prices].sort((a,b)=>a.from.localeCompare(b.from));
+  const editUnit=u=>open({title:u.name+' bearbeiten',init:u,fields:[['owner','Eigentümer'],['use','Nutzung'],['area','Wohnfläche m²','num'],['biz','Betriebsausgaben-Ausweis','sel',{ja:'Ja',nein:'Nein'}],
+    ...[2023,2024,2025,2026].map(y=>['adv'+y,`Vorauszahlung ${y}, €/Monat`,'num'])],
+    onSave:async o=>{if(!o.area)return'Die Wohnfläche muss größer als 0 sein.';await run([['put','units',o]])}});
+  const editPrice=p=>open({title:p?'Strompreis ändern':'Neuer Strompreis',init:p||{id:uid(),from:today(),kind:'intern',history:[]},
+    note:'Gilt ab dem Stichtag bis zum nächsten Eintrag. Ab 2027 ist zusätzlich ein externer Monatspreis für den Netzbezug möglich.',
+    fields:[['from','Gültig ab','date'],['ct','Cent je kWh (inkl. Beschaffung und Bereitstellung)','num'],['kind','Art','sel',{intern:'Interner Arbeitspreis',extern:'Extern, dynamisch (ab 2027)'}],['reason','Änderungsgrund']],
+    onSave:async o=>{if(!o.from||o.from<'2023-01-01')return'Stichtag ab 01.01.2023 wählen.';if(o.ct==null)return'Preis eingeben.';
+      if(o.kind==='extern'&&o.from<'2027-01-01')return'Externe dynamische Preise gelten erst ab 2027.';
+      if(prices.some(x=>x.id!==o.id&&x.from===o.from&&x.kind===o.kind))return'Für diesen Stichtag gibt es schon einen Preis.';
+      const changed=!p||p.ct!==o.ct||p.from!==o.from||p.kind!==o.kind;
+      if(changed){const start=p&&p.from<o.from?p.from:o.from;const retro=start<=today();
+        o.history=[...(o.history||[]),{at:today(),old:p?p.ct:null,now:o.ct,from:o.from,retro,years:retro?years(prices,start,o.id):[],reason:o.reason}];o.sample=false}
+      await run([['put','prices',o]])}});
+  const delPrice=p=>{if(!confirm(`Preis ab ${de(p.from)} löschen? Abrechnungen ab diesem Datum ändern sich.`))return;
+    run([['del','prices',p.id],['put','settings',{...s,log:[...s.log,{at:today(),text:`Preis ${fmt(p.ct)} ct ab ${de(p.from)} gelöscht`,years:years(prices,p.from,p.id)}]}]])};
+  return <>
+    <section className="box"><h2>Wohneinheiten</h2>{data.units.map(u=><div key={u.id} className="row">
+      <div><b>{u.name}, {u.owner}</b><div>{u.use}</div><div>{fmt(u.area)} m², Vorauszahlung 2026: {fmt(u.adv2026)} € je Monat{u.biz==='ja'&&', eigener Betriebsausgaben-Ausweis'}</div></div>
+      <button className="sec" onClick={()=>editUnit(u)}>Bearbeiten</button></div>)}</section>
+    <section className="box"><h2>Technik</h2><p>PV-Anlage {fmt(s.kwp)} kWp mit {fmt(s.battery)} kWh Speicher, in Betrieb seit {de(s.pvDate)}.<br/>Energymanager-Daten ab {de(s.emDate)}; davor Zählerstände und Interpolation.<br/>Wallbox in Betrieb seit {de(s.wbDate)}.</p>
+      <button className="sec mt-3" onClick={()=>open({title:'Technische Eckdaten',init:s,fields:[['kwp','PV-Leistung kWp','num'],['battery','Speicher kWh','num'],['pvDate','PV in Betrieb seit','date'],['emDate','Energymanager-Daten ab','date'],['wbDate','Wallbox in Betrieb seit','date']],onSave:o=>run([['put','settings',o]])})}>Bearbeiten</button></section>
+    <section className="box"><h2>Strompreise</h2>{prices.map(p=><div key={p.id} className="row">
+      <div><b>ab {de(p.from)}: {fmt(p.ct)} ct/kWh</b> {p.kind==='extern'?'(extern)':''}{p.sample&&<span className="ml-2 text-amber-800">Musterwert, bitte ersetzen</span>}
+        {p.history.filter(h=>h.retro).map((h,i)=><div key={i} className="warn">Rückwirkend am {de(h.at)}: {h.old==null?'neu':fmt(h.old)+' ct'} → {fmt(h.now)} ct. Betrifft {h.years.join(', ')}. {h.reason}</div>)}</div>
+      <div className="flex gap-2"><button className="sec" onClick={()=>editPrice(p)}>Ändern</button><button className="sec" onClick={()=>delPrice(p)}>Löschen</button></div></div>)}
+      {s.log.map((l,i)=><div key={i} className="warn">{de(l.at)}: {l.text}. Betrifft {l.years.join(', ')||'keine Vergangenheit'}.</div>)}
+      <button className="btn mt-2" onClick={()=>editPrice()}>Preis hinzufügen</button></section>
+  </>;
+}
+
+function Meters({data,run,open}){
+  const s=data.settings[0];
+  const of=id=>data.meters.filter(m=>m.pointId===id).sort((a,b)=>a.installed.localeCompare(b.installed));
+  const check=m=>{if(!m.serial||!m.installed||m.start==null)return'Zähler_ID, Einbaudatum und Anfangsstand sind Pflicht.';
+    if(data.meters.some(x=>x.id!==m.id&&x.serial===m.serial&&x.pointId===m.pointId))return'Diese Zähler_ID gibt es an der Messstelle schon.';
+    if((m.removed&&m.end==null)||(!m.removed&&m.end!=null))return'Ausbaudatum und Endstand gehören zusammen.';
+    if(m.removed&&m.removed<m.installed)return'Ausbau liegt vor dem Einbau.';
+    if(m.end!=null&&m.end<m.start)return'Der Endstand ist kleiner als der Anfangsstand. War es ein Zählerwechsel, diesen getrennt dokumentieren.';
+    if(of(m.pointId).some(x=>x.id!==m.id&&(!x.removed||m.installed<x.removed)&&(!m.removed||x.installed<m.removed)))return'Der Zeitraum überschneidet sich mit einem anderen Zähler dieser Messstelle.'};
+  const meterFields=[['serial','Zähler_ID'],['installed','Einbaudatum','date'],['start','Anfangsstand','num'],['removed','Ausbaudatum (leer = aktiv)','date'],['end','Endstand','num']];
+  const editMeter=(p,m)=>open({title:`Zähler an „${p.name}“`,init:m||{id:uid(),pointId:p.id},fields:meterFields,
+    onSave:async o=>{const e=check(o);if(e)return e;await run([['put','meters',o]])}});
+  const swap=(p,old)=>open({title:`Zählerwechsel: ${p.name}`,init:{},note:`Alt-Zähler ${old.serial}, eingebaut am ${de(old.installed)} mit Stand ${fmt(old.start)}.`,
+    fields:[['removed','1. Ausbaudatum alt','date'],['end','2. Endstand alt','num'],['serial','3. Neue Zähler_ID'],['installed','4. Einbaudatum neu','date'],['start','5. Anfangsstand neu','num']],
+    onSave:async o=>{if(!o.removed||o.end==null)return'Ausbaudatum und Endstand des Alt-Zählers eingeben.';
+      if(o.installed&&o.installed<o.removed)return'Der neue Zähler kann nicht vor dem Ausbau eingebaut sein.';
+      if(o.serial===old.serial)return'Die neue Zähler_ID muss sich von der alten unterscheiden.';
+      const a={...old,removed:o.removed,end:o.end},n={id:uid(),pointId:p.id,serial:o.serial,installed:o.installed,start:o.start};
+      const e=check(a)||(!n.serial||!n.installed||n.start==null?'Alle Angaben zum neuen Zähler ausfüllen.':data.meters.some(x=>x.pointId===p.id&&x.serial===n.serial)&&'Diese Zähler_ID gibt es schon.');
+      if(e)return e;await run([['put','meters',a],['put','meters',n]])}});
+  const editPoint=p=>open({title:p?'Messstelle bearbeiten':'Neue Messstelle',init:p||{id:uid(),kind:'power',role:'common',unit:''},
+    note:'Die Stromrolle zählt nur bei der Art „Strom“.',
+    fields:[['name','Name'],['kind','Zählerart','sel',Object.fromEntries(Object.entries(KINDS).map(([k,v])=>[k,v[0]]))],['role','Stromrolle','sel',{'':'–',...ROLES}],['unit','Zuordnung (bei Wallbox: Ladestrom)','sel',UNITS]],
+    onSave:async o=>{if(!o.name)return'Name eingeben.';if(o.kind!=='power')o.role='';else{if(!o.role)return'Stromrolle wählen.';if(o.role==='sub'&&!o.unit)return'Unterzähler brauchen eine Wohnung.'}await run([['put','points',o]])}});
+  return <>
+    <button className="btn mb-4" onClick={()=>editPoint()}>Messstelle hinzufügen</button>
+    <div className="grid xl:grid-cols-2 gap-x-4">{Object.keys(KINDS).flatMap(k=>data.points.filter(p=>p.kind===k).sort((a,b)=>a.name.localeCompare(b.name))).map(p=>{
+      const ms=of(p.id),active=ms.find(m=>!m.removed),unit=KINDS[p.kind][1],since=p.role==='wallbox'?s.wbDate:p.role==='pv'?s.pvDate:null;
+      const done=ms.filter(m=>m.end!=null).reduce((a,m)=>a+m.end-m.start,0);
+      return <section key={p.id} className="box">
+        <h2 className="!mb-1">{p.name}</h2><p>{KINDS[p.kind][0]}{p.role&&', '+ROLES[p.role]}{p.unit&&', '+UNITS[p.unit]}</p>
+        {!ms.length&&<p className="my-2">Noch kein Zähler. Lege den eingebauten Zähler mit Stand an.</p>}
+        {ms.map(m=><div key={m.id} className="row"><div><b>{m.serial}</b> {m.removed?'ausgebaut':'aktiv'}<div>{de(m.installed)}: {fmt(m.start)} {unit}{m.removed&&` bis ${de(m.removed)}: ${fmt(m.end)} ${unit}`}</div>
+          {since&&m.installed<since&&<div className="warn">Einbau liegt vor der Inbetriebnahme am {de(since)}. Bitte prüfen.</div>}</div>
+          <div className="flex gap-2"><button className="sec" onClick={()=>editMeter(p,m)}>Ändern</button><button className="sec" onClick={()=>confirm(`Zähler ${m.serial} löschen?`)&&run([['del','meters',m.id]])}>Löschen</button></div></div>)}
+        {done>0&&<p className="font-semibold">Verbrauch ausgebauter Zähler: {fmt(done)} {unit}</p>}
+        <div className="flex flex-wrap gap-2 mt-3">
+          {active?<button className="btn" onClick={()=>swap(p,active)}>Zählerwechsel dokumentieren</button>:<button className="btn" onClick={()=>editMeter(p)}>Zähler anlegen</button>}
+          <button className="sec" onClick={()=>editPoint(p)}>Messstelle bearbeiten</button>
+          {!ms.length&&<button className="sec" onClick={()=>confirm(`Messstelle „${p.name}“ löschen?`)&&run([['del','points',p.id]])}>Löschen</button>}
+        </div></section>})}</div>
+  </>;
+}
+
+const TABS=['Jahresübersicht','Stammdaten & Strompreise','Zähler & Messstellen','Verbrauchserfassung','Kosten & Rechnungen','Abrechnungen'];
+function App(){
+  const [data,setData]=useState(null),[tab,setTab]=useState(1),[form,setForm]=useState(null),[msg,setMsg]=useState('');
+  const refresh=async()=>setData(await loadAll());
+  const run=async ops=>{try{await tx(ops);await refresh()}catch(e){setMsg('Speichern fehlgeschlagen: '+e?.message);throw e}};
+  useEffect(()=>{(async()=>{try{navigator.storage?.persist?.();let d=await loadAll();if(!d.settings.length){await tx(seed());d=await loadAll()}setData(d)}catch(e){setMsg('Der lokale Speicher ist nicht verfügbar (privates Surfen?). '+e?.message)}})()},[]);
+  const backup=async()=>{const json=JSON.stringify({app:'hausabrechnung',version:1,data:await loadAll()});
+    const name=`hausabrechnung-backup-${today()}.json`,file=new File([json],name,{type:'application/json'});
+    if(navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return}}
+    const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=name;a.click()};
+  const restore=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
+    try{const b=JSON.parse(await f.text());if(b.app!=='hausabrechnung'||b.version!==1||!STORES.every(s=>Array.isArray(b.data?.[s]))||!b.data.settings.length)throw new Error('Keine gültige Backup-Datei.');
+      if(!confirm('Alle Daten auf diesem iPad durch das Backup ersetzen?'))return;
+      await run(STORES.flatMap(s=>[['clear',s],...b.data[s].map(v=>['put',s,v])]));setMsg('Backup geladen.')}catch(err){setMsg('Backup nicht geladen: '+err.message)}};
+  if(!data)return <p className="p-6">{msg||'Daten werden geladen.'}</p>;
+  const planned={3:'Ablesungen mit Foto, Prüfansicht, Plausibilitätswarnungen und Stichtagswerte.',4:'Rechnungen als PDF mit Prüfansicht.',5:'Betriebs- und Heizkosten sowie interne Stromabrechnung als getrennte A4-Dokumente.'};
+  return <div className="max-w-7xl mx-auto p-3">
+    <header className="flex flex-wrap justify-between items-center gap-2 mb-3"><h1 className="text-2xl font-bold">Hausabrechnung</h1>
+      <div className="flex flex-wrap gap-2"><button className="btn" onClick={backup}>Backup speichern (JSON)</button>
+        <label className="sec flex items-center">Backup laden (JSON)<input type="file" accept=".json,application/json" className="hidden" onChange={restore}/></label></div></header>
+    {msg&&<p className="warn" onClick={()=>setMsg('')}>{msg} (zum Schließen tippen)</p>}
+    <div className="lg:flex gap-4">
+      <nav className="grid grid-cols-2 md:grid-cols-3 lg:flex lg:flex-col gap-2 mb-4 lg:w-60 lg:shrink-0 lg:self-start">{TABS.map((t,i)=><button key={t} className={(tab===i?'btn':'sec')+' min-h-[56px]'} onClick={()=>setTab(i)}>{t}</button>)}</nav>
+      <main className="flex-1 min-w-0">
+        {tab===1&&<Master data={data} run={run} open={setForm}/>}
+        {tab===2&&<Meters data={data} run={run} open={setForm}/>}
+        {tab===0&&<section className="box"><h2>Jahresübersicht ab 2023</h2>{Array.from({length:+today().slice(0,4)-2022},(_,i)=>2023+i).map(y=><div key={y} className="row"><b>{y}</b><span>Noch keine Abrechnung{data.prices.some(p=>p.history.some(h=>h.years.includes(y)&&h.old!=null))&&', Strompreis rückwirkend geändert'}</span></div>)}</section>}
+        {planned[tab]&&<section className="box"><h2>{TABS[tab]}</h2><p>Folgt in einer späteren Ausbaustufe: {planned[tab]}</p></section>}
+      </main></div>
+    {form&&<Form {...form} onClose={()=>setForm(null)}/>}
+  </div>;
+}
+document.getElementById('root').style.padding=0;
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
