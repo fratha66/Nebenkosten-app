@@ -64,11 +64,50 @@ async function tx(ops){const db=await openDB();return new Promise((ok,no)=>{cons
   ops.forEach(([a,s,v])=>{const o=t.objectStore(s);a==='put'?o.put(v):a==='del'?o.delete(v):o.clear()});
   t.oncomplete=ok;t.onerror=t.onabort=()=>no(t.error)})}
 async function loadAll(){const db=await openDB();const out={};await Promise.all(STORES.map(s=>new Promise((ok,no)=>{
-  const r=db.transaction(s).objectStore(s).getAll();r.onsuccess=()=>{out[s]=r.result;ok()};r.onerror=()=>no(r.error)})));return out}
+  const r=db.transaction(s).objectStore(s).getAll();r.onsuccess=()=>{out[s]=r.result;ok()};r.onerror=()=>no(r.error)})));
+  out.units=out.units.map(fixUnit);out.points=out.points.map(fixPoint);return out}
+
+/* Alte Jahresfelder adv2023–adv2026 werden zu Historien-Einträgen */
+function fixUnit(u){if(u.advances)return u;const {adv2023,adv2024,adv2025,adv2026,...rest}=u;let last=0;const advances=[];
+  [2023,2024,2025,2026].forEach(y=>{const a=u['adv'+y]??0;if(a!==last){advances.push({id:u.id+'-'+y,from:y+'-01-01',cat:'betrieb',amount:a});last=a}});
+  return {...rest,advances}}
+function fixPoint(p){return p.unitAssignment?p:{...p,unitAssignment:p.unit||'total',unit:p.role==='wallbox'?p.unit:''}}
+
+const CATS={betrieb:'Betriebs-/Heizkosten',strom:'Strom'};
+const ASSIGN={we1:'Wohneinheit 1',we2:'Wohneinheit 2',we3:'Wohneinheit 3',we23:'Summe aus Wohneinheit 2 + 3',total:'Total'};
+/* Monatsgenau; bei Wechsel innerhalb eines Monats tagesanteilig */
+function yearSum(list,cat,y){const l=list.filter(a=>a.cat===cat).sort((a,b)=>a.from.localeCompare(b.from));let sum=0;
+  for(let m=0;m<12;m++){const days=new Date(Date.UTC(y,m+1,0)).getUTCDate();
+    for(let d=1;d<=days;d++){const iso=new Date(Date.UTC(y,m,d)).toISOString().slice(0,10);let amount=0;for(const a of l){if(a.from<=iso)amount=a.amount}sum+=amount/days}}
+  return sum}
+
+function Advances({unit,run,open}){
+  const list=[...unit.advances].sort((a,b)=>a.from.localeCompare(b.from)||a.cat.localeCompare(b.cat));
+  const save=advances=>run([['put','units',{...unit,advances}]]);
+  const edit=e=>open({title:`${unit.name}: Vorauszahlung ${e?'ändern':'hinzufügen'}`,init:e||{id:uid(),from:today().slice(0,4)+'-01-01',cat:'betrieb'},
+    note:'Der Betrag gilt je Monat ab diesem Datum bis zum nächsten Eintrag derselben Kategorie. 0 € beendet die Zahlung.',
+    fields:[['from','Gültig ab','date'],['cat','Kategorie','sel',CATS],['amount','Monatlicher Abschlag €','num']],
+    onSave:async o=>{if(!o.from)return'Datum eingeben.';if(o.amount==null)return'Betrag eingeben.';
+      if(unit.advances.some(a=>a.id!==o.id&&a.cat===o.cat&&a.from===o.from))return'Für dieses Datum und diese Kategorie gibt es schon einen Eintrag.';
+      await save([...unit.advances.filter(a=>a.id!==o.id),o])}});
+  const now=+today().slice(0,4),ys=list.map(a=>+a.from.slice(0,4));
+  const first=Math.min(now,...ys),last=Math.max(now+1,...ys);
+  return <div className="mt-3">
+    <h3 className="font-bold">Vorauszahlungen</h3>
+    {!list.length&&<p>Noch keine Einträge.</p>}
+    {list.map(a=><div key={a.id} className="row"><div>ab {de(a.from)}: <b>{fmt(a.amount)} € je Monat</b><div>{CATS[a.cat]}</div></div>
+      <div className="flex gap-2"><button className="sec" onClick={()=>edit(a)}>Ändern</button><button className="sec" onClick={()=>confirm(`Abschlag ab ${de(a.from)} löschen?`)&&save(unit.advances.filter(x=>x.id!==a.id))}>Löschen</button></div></div>)}
+    <button className="btn my-2" onClick={()=>edit()}>Abschlag hinzufügen</button>
+    <div className="overflow-x-auto"><table className="w-full text-right"><caption className="text-left font-semibold py-2">Jahressummen laut Abschlägen (01.01.–31.12.)</caption>
+      <thead><tr><th className="text-left">Jahr</th><th>Betrieb/Heizung</th><th>Strom</th></tr></thead>
+      <tbody>{Array.from({length:last-first+1},(_,i)=>first+i).map(y=><tr key={y} className="border-t border-slate-200"><td className="text-left py-2">{y}</td><td>{fmt(yearSum(list,'betrieb',y))} €</td><td>{fmt(yearSum(list,'strom',y))} €</td></tr>)}</tbody></table></div>
+  </div>}
+
+
 
 const KINDS={heat:['Wärmemenge Heizung','kWh'],hot:['Wärmemenge Warmwasser','kWh'],cold:['Wasser kalt','m³'],warm:['Wasser warm','m³'],gas:['Gas','m³'],power:['Strom','kWh']};
 const ROLES={grid:'Hauptzähler (Netzbetreiber)',pv:'PV-Erzeugung / Energymanager',wallbox:'Wallbox-Zähler',common:'Allgemeinstrom',sub:'Wohnungs-Unterzähler'};
-const UNITS={'':'Ganzes Haus',we1:'WE 1',we2:'WE 2',we3:'WE 3 Praxis'};
+const UNITS={'':'–',we1:'WE 1',we2:'WE 2',we3:'WE 3 Praxis'};
 
 function seed(){
   const unit=(id,name,owner,use,area,adv,biz)=>({id,name,owner,use,area,adv2023:adv,adv2024:adv,adv2025:adv,adv2026:adv,biz});
@@ -107,8 +146,7 @@ function years(prices,from,id){const next=prices.filter(p=>p.id!==id&&p.from>fro
 
 function Master({data,run,open}){
   const s=data.settings[0];const prices=[...data.prices].sort((a,b)=>a.from.localeCompare(b.from));
-  const editUnit=u=>open({title:u.name+' bearbeiten',init:u,fields:[['owner','Eigentümer'],['use','Nutzung'],['area','Wohnfläche m²','num'],['biz','Betriebsausgaben-Ausweis','sel',{ja:'Ja',nein:'Nein'}],
-    ...[2023,2024,2025,2026].map(y=>['adv'+y,`Vorauszahlung ${y}, €/Monat`,'num'])],
+  const editUnit=u=>open({title:u.name+' bearbeiten',init:u,fields:[['owner','Eigentümer'],['use','Nutzung'],['area','Wohnfläche m²','num'],['biz','Betriebsausgaben-Ausweis','sel',{ja:'Ja',nein:'Nein'}]],
     onSave:async o=>{if(!o.area)return'Die Wohnfläche muss größer als 0 sein.';await run([['put','units',o]])}});
   const editPrice=p=>open({title:p?'Strompreis ändern':'Neuer Strompreis',init:p||{id:uid(),from:today(),kind:'intern',history:[]},
     note:'Gilt ab dem Stichtag bis zum nächsten Eintrag. Ab 2027 ist zusätzlich ein externer Monatspreis für den Netzbezug möglich.',
@@ -123,9 +161,10 @@ function Master({data,run,open}){
   const delPrice=p=>{if(!confirm(`Preis ab ${de(p.from)} löschen? Abrechnungen ab diesem Datum ändern sich.`))return;
     run([['del','prices',p.id],['put','settings',{...s,log:[...s.log,{at:today(),text:`Preis ${fmt(p.ct)} ct ab ${de(p.from)} gelöscht`,years:years(prices,p.from,p.id)}]}]])};
   return <>
-    <section className="box"><h2>Wohneinheiten</h2>{data.units.map(u=><div key={u.id} className="row">
-      <div><b>{u.name}, {u.owner}</b><div>{u.use}</div><div>{fmt(u.area)} m², Vorauszahlung 2026: {fmt(u.adv2026)} € je Monat{u.biz==='ja'&&', eigener Betriebsausgaben-Ausweis'}</div></div>
-      <button className="sec" onClick={()=>editUnit(u)}>Bearbeiten</button></div>)}</section>
+    <section className="box"><h2>Wohneinheiten</h2>{data.units.map(u=><div key={u.id} className="border-t border-slate-200 py-3">
+      <div className="flex flex-wrap justify-between gap-2"><div><b>{u.name}, {u.owner}</b><div>{u.use}</div><div>{fmt(u.area)} m²{u.biz==='ja'&&', eigener Betriebsausgaben-Ausweis'}</div></div>
+      <button className="sec" onClick={()=>editUnit(u)}>Bearbeiten</button></div>
+      <Advances unit={u} run={run} open={open}/></div>)}</section>
     <section className="box"><h2>Technik</h2><p>PV-Anlage {fmt(s.kwp)} kWp mit {fmt(s.battery)} kWh Speicher, in Betrieb seit {de(s.pvDate)}.<br/>Energymanager-Daten ab {de(s.emDate)}; davor Zählerstände und Interpolation.<br/>Wallbox in Betrieb seit {de(s.wbDate)}.</p>
       <button className="sec mt-3" onClick={()=>open({title:'Technische Eckdaten',init:s,fields:[['kwp','PV-Leistung kWp','num'],['battery','Speicher kWh','num'],['pvDate','PV in Betrieb seit','date'],['emDate','Energymanager-Daten ab','date'],['wbDate','Wallbox in Betrieb seit','date']],onSave:o=>run([['put','settings',o]])})}>Bearbeiten</button></section>
     <section className="box"><h2>Strompreise</h2>{prices.map(p=><div key={p.id} className="row">
@@ -157,17 +196,17 @@ function Meters({data,run,open}){
       const a={...old,removed:o.removed,end:o.end},n={id:uid(),pointId:p.id,serial:o.serial,installed:o.installed,start:o.start};
       const e=check(a)||(!n.serial||!n.installed||n.start==null?'Alle Angaben zum neuen Zähler ausfüllen.':data.meters.some(x=>x.pointId===p.id&&x.serial===n.serial)&&'Diese Zähler_ID gibt es schon.');
       if(e)return e;await run([['put','meters',a],['put','meters',n]])}});
-  const editPoint=p=>open({title:p?'Messstelle bearbeiten':'Neue Messstelle',init:p||{id:uid(),kind:'power',role:'common',unit:''},
-    note:'Die Stromrolle zählt nur bei der Art „Strom“.',
-    fields:[['name','Name'],['kind','Zählerart','sel',Object.fromEntries(Object.entries(KINDS).map(([k,v])=>[k,v[0]]))],['role','Stromrolle','sel',{'':'–',...ROLES}],['unit','Zuordnung (bei Wallbox: Ladestrom)','sel',UNITS]],
-    onSave:async o=>{if(!o.name)return'Name eingeben.';if(o.kind!=='power')o.role='';else{if(!o.role)return'Stromrolle wählen.';if(o.role==='sub'&&!o.unit)return'Unterzähler brauchen eine Wohnung.'}await run([['put','points',o]])}});
+  const editPoint=p=>open({title:p?'Messstelle bearbeiten':'Neue Messstelle',init:p||{id:uid(),kind:'power',role:'common',unit:'',unitAssignment:'total'},
+    note:'Die Stromrolle zählt nur bei der Art „Strom“, die Wallbox-Zuordnung nur beim Wallbox-Zähler.',
+    fields:[['name','Name'],['kind','Zählerart','sel',Object.fromEntries(Object.entries(KINDS).map(([k,v])=>[k,v[0]]))],['role','Stromrolle','sel',{'':'–',...ROLES}],['unitAssignment','Zuordnung Wohneinheit','sel',ASSIGN],['unit','Wallbox-Zuordnung','sel',UNITS]],
+    onSave:async o=>{if(!o.name)return'Name eingeben.';if(o.kind!=='power')o.role='';else{if(!o.role)return'Stromrolle wählen.';}if(o.role!=='wallbox')o.unit='';await run([['put','points',o]])}});
   return <>
     <button className="btn mb-4" onClick={()=>editPoint()}>Messstelle hinzufügen</button>
     <div className="grid xl:grid-cols-2 gap-x-4">{Object.keys(KINDS).flatMap(k=>data.points.filter(p=>p.kind===k).sort((a,b)=>a.name.localeCompare(b.name))).map(p=>{
       const ms=of(p.id),active=ms.find(m=>!m.removed),unit=KINDS[p.kind][1],since=p.role==='wallbox'?s.wbDate:p.role==='pv'?s.pvDate:null;
       const done=ms.filter(m=>m.end!=null).reduce((a,m)=>a+m.end-m.start,0);
       return <section key={p.id} className="box">
-        <h2 className="!mb-1">{p.name}</h2><p>{KINDS[p.kind][0]}{p.role&&', '+ROLES[p.role]}{p.unit&&', '+UNITS[p.unit]}</p>
+        <h2 className="!mb-1">{p.name}</h2><p>{KINDS[p.kind][0]}{p.role&&', '+ROLES[p.role]}</p><p>Zuordnung Wohneinheit: <b>{ASSIGN[p.unitAssignment]}</b></p>{p.unit&&<p>Wallbox-Zuordnung: <b>{UNITS[p.unit]}</b></p>}
         {!ms.length&&<p className="my-2">Noch kein Zähler. Lege den eingebauten Zähler mit Stand an.</p>}
         {ms.map(m=><div key={m.id} className="row"><div><b>{m.serial}</b> {m.removed?'ausgebaut':'aktiv'}<div>{de(m.installed)}: {fmt(m.start)} {unit}{m.removed&&` bis ${de(m.removed)}: ${fmt(m.end)} ${unit}`}</div>
           {since&&m.installed<since&&<div className="warn">Einbau liegt vor der Inbetriebnahme am {de(since)}. Bitte prüfen.</div>}</div>
