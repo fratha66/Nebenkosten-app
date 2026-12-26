@@ -4,7 +4,30 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<title>Hausabrechnung</title>
+<title>Nebenkosten-Abrechnung</title>
+<meta name="apple-mobile-web-app-title" content="Nebenkosten-Abrechnung">
+<script>
+/* App-Icon (180 x 180). Vollflächig, weil iPadOS die Ecken selbst abrundet. */
+(function(){
+  var c=document.createElement('canvas');c.width=c.height=180;
+  var x=c.getContext('2d');
+  function poly(color,p){x.fillStyle=color;x.beginPath();x.moveTo(p[0],p[1]);for(var i=2;i<p.length;i+=2)x.lineTo(p[i],p[i+1]);x.closePath();x.fill()}
+  function line(color,w,a,b,d,e){x.strokeStyle=color;x.lineWidth=w;x.lineCap='round';x.beginPath();x.moveTo(a,b);x.lineTo(d,e);x.stroke()}
+  var g=x.createLinearGradient(0,0,180,180);g.addColorStop(0,'#0f766e');g.addColorStop(1,'#0b2f4a');
+  x.fillStyle=g;x.fillRect(0,0,180,180);
+  /* Sonne */
+  x.fillStyle='#fbbf24';x.beginPath();x.arc(138,42,17,0,2*Math.PI);x.fill();
+  for(var i=0;i<8;i++){var a=i*Math.PI/4,s=Math.sin(a),k=Math.cos(a);line('#fbbf24',5,138+24*k,42+24*s,138+31*k,42+31*s)}
+  /* Haus mit Dach und Tür */
+  poly('#ffffff',[24,92,82,42,140,92,126,92,126,150,38,150,38,92]);
+  /* Solarmodul auf der Fassade */
+  poly('#38bdf8',[55,90,109,90,116,122,48,122]);
+  line('#0b2f4a',3,73,90,70,122);line('#0b2f4a',3,91,90,94,122);line('#0b2f4a',3,52,106,112,106);
+  x.fillStyle='#0f766e';x.fillRect(71,130,22,20);
+  var l=document.createElement('link');l.rel='apple-touch-icon';l.sizes='180x180';l.href=c.toDataURL('image/png');
+  document.head.appendChild(l);
+})();
+</script>
 <script src="https://cdn.tailwindcss.com/3.4.17"></script>
 <script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
@@ -165,7 +188,7 @@ function App(){
   const run=async ops=>{try{await tx(ops);await refresh()}catch(e){setMsg('Speichern fehlgeschlagen: '+e?.message);throw e}};
   useEffect(()=>{(async()=>{try{navigator.storage?.persist?.();let d=await loadAll();if(!d.settings.length){await tx(seed());d=await loadAll()}setData(d)}catch(e){setMsg('Der lokale Speicher ist nicht verfügbar (privates Surfen?). '+e?.message)}})()},[]);
   const backup=async()=>{const json=JSON.stringify({app:'hausabrechnung',version:1,data:await loadAll()});
-    const name=`hausabrechnung-backup-${today()}.json`,file=new File([json],name,{type:'application/json'});
+    const name=`nebenkosten-abrechnung-backup-${today()}.json`,file=new File([json],name,{type:'application/json'});
     if(navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return}}
     const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=name;a.click()};
   const restore=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
@@ -175,7 +198,7 @@ function App(){
   if(!data)return <p className="p-6">{msg||'Daten werden geladen.'}</p>;
   const planned={3:'Ablesungen mit Foto, Prüfansicht, Plausibilitätswarnungen und Stichtagswerte.',4:'Rechnungen als PDF mit Prüfansicht.',5:'Betriebs- und Heizkosten sowie interne Stromabrechnung als getrennte A4-Dokumente.'};
   return <div className="max-w-7xl mx-auto p-3">
-    <header className="flex flex-wrap justify-between items-center gap-2 mb-3"><h1 className="text-2xl font-bold">Hausabrechnung</h1>
+    <header className="flex flex-wrap justify-between items-center gap-2 mb-3"><h1 className="text-2xl font-bold">Nebenkosten-Abrechnung</h1>
       <div className="flex flex-wrap gap-2"><button className="btn" onClick={backup}>Backup speichern (JSON)</button>
         <label className="sec flex items-center">Backup laden (JSON)<input type="file" accept=".json,application/json" className="hidden" onChange={restore}/></label></div></header>
     {msg&&<p className="warn" onClick={()=>setMsg('')}>{msg} (zum Schließen tippen)</p>}
