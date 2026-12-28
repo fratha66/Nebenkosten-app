@@ -65,6 +65,8 @@ async function tx(ops){const db=await openDB();return new Promise((ok,no)=>{cons
   t.oncomplete=ok;t.onerror=t.onabort=()=>no(t.error)})}
 async function loadAll(){const db=await openDB();const out={};await Promise.all(STORES.map(s=>new Promise((ok,no)=>{
   const r=db.transaction(s).objectStore(s).getAll();r.onsuccess=()=>{out[s]=r.result;ok()};r.onerror=()=>no(r.error)})));
+  const main=out.settings.find(x=>x.id==='main');
+  if(main&&!main.m2){await tx([['put','settings',{...main,m2:true}],...(out.points.some(p=>p.role==='feed')?[]:[['put','points',{id:'feed-280',name:'Netzeinspeisung 2.8.0',kind:'power',role:'feed',unit:'',unitAssignment:'total'}]])]);return loadAll()}
   out.units=out.units.map(fixUnit);out.points=out.points.map(fixPoint);return out}
 
 /* Alte Jahresfelder adv2023–adv2026 werden zu Historien-Einträgen */
@@ -106,7 +108,7 @@ function Advances({unit,run,open}){
 
 
 const KINDS={heat:['Wärmemenge Heizung','kWh'],hot:['Wärmemenge Warmwasser','kWh'],cold:['Wasser kalt','m³'],warm:['Wasser warm','m³'],gas:['Gas','m³'],power:['Strom','kWh']};
-const ROLES={grid:'Hauptzähler (Netzbetreiber)',pv:'PV-Erzeugung / Energymanager',wallbox:'Wallbox-Zähler',common:'Allgemeinstrom',sub:'Wohnungs-Unterzähler'};
+const ROLES={grid:'Hauptzähler Netzbezug (1.8.0)',feed:'Netzeinspeisung (2.8.0)',pv:'PV-Erzeugung / Energymanager',wallbox:'Wallbox-Zähler',common:'Allgemeinstrom',sub:'Wohnungs-Unterzähler'};
 const UNITS={'':'–',we1:'WE 1',we2:'WE 2',we3:'WE 3 Praxis'};
 
 function seed(){
@@ -150,9 +152,10 @@ function Master({data,run,open}){
     onSave:async o=>{if(!o.area)return'Die Wohnfläche muss größer als 0 sein.';await run([['put','units',o]])}});
   const editPrice=p=>open({title:p?'Strompreis ändern':'Neuer Strompreis',init:p||{id:uid(),from:today(),kind:'intern',history:[]},
     note:'Gilt ab dem Stichtag bis zum nächsten Eintrag. Ab 2027 ist zusätzlich ein externer Monatspreis für den Netzbezug möglich.',
-    fields:[['from','Gültig ab','date'],['ct','Cent je kWh (inkl. Beschaffung und Bereitstellung)','num'],['kind','Art','sel',{intern:'Interner Arbeitspreis',extern:'Extern, dynamisch (ab 2027)'}],['reason','Änderungsgrund']],
+    fields:[['from','Gültig ab','date'],['ct','Cent je kWh (inkl. Beschaffung und Bereitstellung)','num'],['kind','Art','sel',{intern:'Interner Arbeitspreis',extern:'Dynamisch: Monatsdurchschnitt (ab 2027)'}],['reason','Änderungsgrund']],
     onSave:async o=>{if(!o.from||o.from<'2023-01-01')return'Stichtag ab 01.01.2023 wählen.';if(o.ct==null)return'Preis eingeben.';
       if(o.kind==='extern'&&o.from<'2027-01-01')return'Externe dynamische Preise gelten erst ab 2027.';
+      if(o.kind==='extern'&&!o.from.endsWith('-01'))return'Monatsdurchschnitt bitte ab dem 1. eines Monats erfassen.';
       if(prices.some(x=>x.id!==o.id&&x.from===o.from&&x.kind===o.kind))return'Für diesen Stichtag gibt es schon einen Preis.';
       const changed=!p||p.ct!==o.ct||p.from!==o.from||p.kind!==o.kind;
       if(changed){const start=p&&p.from<o.from?p.from:o.from;const retro=start<=today();
@@ -176,7 +179,7 @@ function Master({data,run,open}){
   </>;
 }
 
-function Meters({data,run,open}){
+function Meters({data,run,open,swapId,clearSwap}){
   const s=data.settings[0];
   const of=id=>data.meters.filter(m=>m.pointId===id).sort((a,b)=>a.installed.localeCompare(b.installed));
   const check=m=>{if(!m.serial||!m.installed||m.start==null)return'Zähler_ID, Einbaudatum und Anfangsstand sind Pflicht.';
@@ -200,6 +203,7 @@ function Meters({data,run,open}){
     note:'Die Stromrolle zählt nur bei der Art „Strom“, die Wallbox-Zuordnung nur beim Wallbox-Zähler.',
     fields:[['name','Name'],['kind','Zählerart','sel',Object.fromEntries(Object.entries(KINDS).map(([k,v])=>[k,v[0]]))],['role','Stromrolle','sel',{'':'–',...ROLES}],['unitAssignment','Zuordnung Wohneinheit','sel',ASSIGN],['unit','Wallbox-Zuordnung','sel',UNITS]],
     onSave:async o=>{if(!o.name)return'Name eingeben.';if(o.kind!=='power')o.role='';else{if(!o.role)return'Stromrolle wählen.';}if(o.role!=='wallbox')o.unit='';await run([['put','points',o]])}});
+  useEffect(()=>{const p=data.points.find(x=>x.id===swapId),a=p&&of(p.id).find(m=>!m.removed);if(a)swap(p,a);if(swapId)clearSwap()},[]);
   return <>
     <button className="btn mb-4" onClick={()=>editPoint()}>Messstelle hinzufügen</button>
     <div className="grid xl:grid-cols-2 gap-x-4">{Object.keys(KINDS).flatMap(k=>data.points.filter(p=>p.kind===k).sort((a,b)=>a.name.localeCompare(b.name))).map(p=>{
@@ -220,9 +224,186 @@ function Meters({data,run,open}){
   </>;
 }
 
+/* ===== Modul 2: Verbrauchserfassung ===== */
+const DAY=864e5,ms=d=>Date.parse(d+'T00:00:00Z'),days=(a,b)=>Math.round((ms(b)-ms(a))/DAY),addDays=(d,n)=>new Date(ms(d)+n*DAY).toISOString().slice(0,10);
+const EMCOLS=['Erzeugung (Wh)','Gesamtverbrauch (Wh)','Netzbezug (Wh)','Speicherentladung (Wh)','Direktverbrauch (Wh)','SOLARWATT Charger vision (2TAH9320518Q037) (Wh)'];
+const EMNAMES=['Erzeugung','Gesamtverbrauch','Netzbezug','Speicherentladung','Direktverbrauch','Wallbox 2TAH9320518Q037'];
+const meterReadings=data=>data.readings.filter(r=>!r.type);
+const sinceOf=(p,s)=>p.role==='wallbox'?s.wbDate:p.role==='pv'||p.role==='feed'?s.pvDate:null;
+
+/* Stichtage: fortlaufender Verbrauch über alle physischen Zähler. Nur bestätigte Ablesungen zählen. */
+function series(data,p){let off=0;const byDay={},meters=data.meters.filter(m=>m.pointId===p.id).sort((a,b)=>a.installed.localeCompare(b.installed)).map(m=>{
+  const mm={...m,off};const add=(d,v)=>byDay[d]={d,c:mm.off+v-m.start};add(m.installed,m.start);
+  meterReadings(data).filter(r=>r.meterId===m.id&&r.status==='ok').forEach(r=>add(r.date,r.value));
+  if(m.removed){add(m.removed,m.end);off+=m.end-m.start}return mm});
+  return {meters,pts:Object.values(byDay).sort((a,b)=>a.d.localeCompare(b.d))}}
+function at({meters,pts},date,since){const t=since&&date<since?since:date;let i=pts.findIndex(x=>x.d>=t);const exact=i>=0&&pts[i].d===t;
+  if(!pts.length||(pts.length<2&&!exact))return null;
+  let how=exact?'exakt abgelesen':i>0?'interpoliert':i===0?'zurückgerechnet':'hochgerechnet';
+  const j=i<0?pts.length-1:Math.max(i,1),a=pts[j-1],b=pts[j];const rate=a&&b?(b.c-a.c)/days(a.d,b.d):null;
+  const c=exact?pts[i].c:a.c+rate*days(a.d,t);const m=[...meters].reverse().find(x=>x.installed<=t)||meters[0];
+  if(t!==date)how+=` (ab Inbetriebnahme ${de(since)})`;
+  return {c,rate,how,value:c-m.off+m.start,serial:m.serial}}
+
+function warnings(data,id,meterId,date,value){const m=data.meters.find(x=>x.id===meterId),w=[];if(!m||!date||value==null)return{w,lower:false};
+  if(date<m.installed)w.push('Datum liegt vor dem Einbau des Zählers.');if(m.removed&&date>m.removed)w.push('Datum liegt nach dem Ausbau des Zählers.');if(date>today())w.push('Datum liegt in der Zukunft.');
+  const l=[{d:m.installed,v:m.start},...meterReadings(data).filter(r=>r.meterId===m.id&&r.id!==id&&r.status==='ok').map(r=>({d:r.date,v:r.value})),...(m.removed?[{d:m.removed,v:m.end}]:[])].sort((a,b)=>a.d.localeCompare(b.d));
+  const before=l.filter(x=>x.d<date),prev=before[before.length-1],next=l.find(x=>x.d>date);
+  const lower=!!prev&&value<prev.v;if(lower)w.push(`Stand ist niedriger als am ${de(prev.d)} (${fmt(prev.v)}). Zählerwechsel?`);
+  if(next&&value>next.v)w.push(`Stand ist höher als am späteren ${de(next.d)} (${fmt(next.v)}).`);
+  const p2=[...before].reverse().find(x=>prev&&x.d<prev.d);
+  if(p2&&!lower){const r1=(prev.v-p2.v)/days(p2.d,prev.d),r2=(value-prev.v)/days(prev.d,date);if(r1>0&&Math.abs(r2/r1-1)>0.3)w.push(`Verbrauchssprung: ${fmt(r2)} statt bisher ${fmt(r1)} je Tag (über 30 %).`)}
+  return {w,lower}}
+
+/* Foto: Aufnahmedatum aus EXIF, Bild auf max. 1600 px verkleinert */
+async function readPhoto(f){const head=new TextDecoder('latin1').decode(await f.slice(0,262144).arrayBuffer());
+  const found=(head.match(/20\d\d:[01]\d:[0-3]\d \d\d:\d\d:\d\d/g)||[]).sort();const date=found[0]?found[0].slice(0,10).replace(/:/g,'-'):'';
+  const url=URL.createObjectURL(f);try{const img=new Image();img.src=url;await img.decode();
+    const k=Math.min(1,1600/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=img.width*k;c.height=img.height*k;c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+    return {date,data:c.toDataURL('image/jpeg',0.8),name:f.name}}finally{URL.revokeObjectURL(url)}}
+
+function Review({data,r,run,close,goSwap}){
+  const [v,setV]=useState({meterId:r.meterId||'',date:r.date||'',value:r.value!=null?String(r.value).replace('.',','):''}),[zoom,setZoom]=useState(100),[err,setErr]=useState('');
+  const file=data.files.find(f=>f.id===r.fileId),value=parse(v.value),m=data.meters.find(x=>x.id===v.meterId);
+  const {w,lower}=warnings(data,r.id,v.meterId,v.date,value);
+  const set=k=>e=>setV({...v,[k]:e.target.value});
+  const roleOf=x=>data.points.find(p=>p.id===x?.pointId)?.role,role=roleOf(m);
+  const base=x=>x.serial.replace(/-?[12]\.8\.0$/,'').trim();
+  const twoWay=data.meters.some(x=>['grid','feed'].includes(roleOf(x)))&&(!m||role==='grid'||role==='feed');
+  const pick=to=>{const d=v.date||today(),c=data.meters.filter(x=>roleOf(x)===to&&x.installed<=d&&(!x.removed||x.removed>=d));
+    const hit=(m&&c.find(x=>base(x)===base(m)))||c[c.length-1];
+    if(!hit)return setErr(`Für ${to==='grid'?'1.8.0':'2.8.0'} ist an diesem Datum kein Zähler angelegt. Bitte unter „Zähler & Messstellen“ anlegen.`);
+    setErr('');setV({...v,meterId:hit.id})};
+  if(m&&((role==='grid'&&m.serial.endsWith('2.8.0'))||(role==='feed'&&m.serial.endsWith('1.8.0'))))w.push('Die Endung der Zähler_ID passt nicht zur Messstelle (1.8.0 = Bezug, 2.8.0 = Einspeisung).');
+  const save=async status=>{if(value!=null&&(!isFinite(value)||value<0))return setErr('Zählerstand als Zahl eingeben.');
+    if(status==='ok'){if(!m||!v.date||value==null)return setErr('Zähler, Datum und Stand sind zum Bestätigen nötig.');
+      if(meterReadings(data).some(x=>x.id!==r.id&&x.status==='ok'&&x.meterId===m.id&&x.date===v.date))return setErr('Für diesen Tag gibt es schon eine bestätigte Ablesung.');
+      if(w.length&&!confirm('Trotz Warnung bestätigen?\n'+w.join('\n')))return}
+    try{await run([['put','readings',{...r,meterId:v.meterId,pointId:m?.pointId||'',date:v.date,value,status}]]);close()}catch(e){setErr('Speichern fehlgeschlagen.')}};
+  return <div className="fixed inset-0 z-20 bg-slate-100 overflow-y-auto p-3"><div className="grid md:grid-cols-2 gap-3">
+    <div className="box !mb-0">{file?<><label>Zoom<input type="range" min="100" max="400" value={zoom} onChange={e=>setZoom(+e.target.value)}/></label>
+      <div className="overflow-auto h-[65vh]"><img src={file.data} alt="Zählerfoto" style={{width:zoom+'%',maxWidth:'none'}}/></div></>:<p>Manuelle Erfassung ohne Foto.</p>}</div>
+    <div className="box !mb-0"><h2>{r.status==='ok'?'Ablesung bearbeiten':'Ungeprüfter Entwurf'}</h2>
+      {twoWay&&<div className="mb-3 rounded-lg border-2 border-teal-800 p-3">
+        <p className="font-semibold mb-2">eBZ-Zweirichtungszähler: Welche Kennzahl steht oben links im Display?</p>
+        <div className="grid grid-cols-2 gap-2">{[['grid','1.8.0 (Bezug)'],['feed','2.8.0 (Einspeisung)']].map(([k,t])=><button key={k} aria-pressed={role===k} className={role===k?'btn':'sec'} onClick={()=>pick(k)}>{t}</button>)}</div>
+        <p className="warn !mb-0">Nur die <b>obere Hauptzeile (kWh)</b> übernehmen. Die untere Zeile (W) ist die Momentanleistung und kein Zählerstand.</p></div>}
+      <label className="block mb-3">Messstelle / Zähler_ID<select value={v.meterId} onChange={set('meterId')}><option value="">Bitte wählen</option>
+        {data.meters.map(x=>{const p=data.points.find(p=>p.id===x.pointId);return <option key={x.id} value={x.id}>{p?.name} · {x.serial}{x.removed?' (ausgebaut)':''}</option>})}</select></label>
+      <label className="block mb-3">Ablesedatum<input type="date" value={v.date} onChange={set('date')}/></label>
+      <label className="block mb-3">Zählerstand {m&&'('+KINDS[data.points.find(p=>p.id===m.pointId)?.kind]?.[1]+')'}<input inputMode="decimal" value={v.value} onChange={set('value')}/></label>
+      {w.map(t=><p key={t} className="warn">{t}</p>)}
+      {lower&&m&&!m.removed&&<button className="sec w-full mb-2" onClick={async()=>{await run([['put','readings',{...r,meterId:v.meterId,date:v.date,value,status:'draft'}]]);close();goSwap(m.pointId)}}>Zählerwechsel dokumentieren</button>}
+      {err&&<p className="warn">{err}</p>}
+      <button className="btn w-full mb-2" onClick={()=>save('ok')}>Prüfen & Bestätigen</button>
+      <div className="flex gap-2"><button className="sec flex-1" onClick={()=>save('draft')}>Als Entwurf speichern</button><button className="sec flex-1" onClick={close}>Abbrechen</button></div>
+    </div></div></div>}
+
+/* Solarwatt CSV */
+function splitLine(line,d){const out=[''];let q=false;for(const ch of line){if(ch==='"')q=!q;else if(ch===d&&!q)out.push('');else out[out.length-1]+=ch}return out.map(x=>x.trim())}
+function parseCSV(text,wbDate){const lines=text.replace(/^\uFEFF/,'').split(/\r?\n/).filter(l=>l.trim());if(lines.length<2)throw new Error('Die Datei enthält keine Daten.');
+  const d=lines[0].split(';').length>lines[0].split(',').length?';':',';const head=splitLine(lines[0],d),rows=lines.slice(1).map(l=>splitLine(l,d));
+  const need=['Timestamp',...EMCOLS],idx=need.map(n=>head.indexOf(n)),missing=need.filter((n,i)=>idx[i]<0);if(missing.length)throw new Error('Spalten fehlen: '+missing.join(', '));
+  const german=rows.slice(0,500).some(r=>idx.slice(1).some(i=>/\d,\d/.test(r[i]||'')))||d===';';
+  const num=s=>{if(!s)return 0;const n=Number(german?s.replace(/\./g,'').replace(',','.'):s);if(!isFinite(n))throw new Error('Unlesbare Zahl: '+s);return n};
+  const out={};rows.forEach((r,line)=>{const t=r[idx[0]]||'';let m,date;
+    if(m=t.match(/^(\d{4})-(\d\d)-(\d\d)/))date=`${m[1]}-${m[2]}-${m[3]}`;else if(m=t.match(/^(\d\d)\.(\d\d)\.(\d{4})/))date=`${m[3]}-${m[2]}-${m[1]}`;else throw new Error(`Zeile ${line+2}: Zeitstempel „${t}“ nicht erkannt.`);
+    const o=out[date]||(out[date]={id:'em-'+date,type:'em',date,v:[0,0,0,0,0,0]});
+    idx.slice(1).forEach((i,k)=>{if(k===5&&date<wbDate)return;o.v[k]+=num(r[i])/1000})});
+  return Object.values(out).sort((a,b)=>a.date.localeCompare(b.date))}
+function gaps(list,from,to){const ok=new Set(list.filter(x=>x.v[0]!==0&&x.v[1]!==0).map(x=>x.date)),res=[];
+  for(let d=from;d<=to;d=addDays(d,1))if(!ok.has(d)){const l=res[res.length-1];if(l&&addDays(l[1],1)===d)l[1]=d;else res.push([d,d])}return res}
+const gapText=g=>g.map(([a,b])=>a===b?de(a):`${de(a)} – ${de(b)}`).join('; ')||'keine';
+const sums=l=>EMNAMES.map((n,i)=>l.reduce((a,x)=>a+x.v[i],0));
+
+/* Strombilanz: führend sind immer die geeichten Zähler, der Energymanager dient nur als Vergleich */
+function Balance({data,year}){
+  const s=data.settings[0],from=`${year}-01-01`,end=`${year}-12-31`,yesterday=addDays(today(),-1);
+  const start=s.pvDate>from?s.pvDate:from,stop=end<yesterday?end:yesterday;
+  const em=data.readings.filter(r=>r.type==='em'),outs=data.readings.filter(r=>r.type==='outage'&&r.from<=end&&r.to>=from);
+  const missing=start<=stop?gaps(em,start,stop):[];const incomplete=!em.length||missing.length>0||outs.length>0||start<s.emDate;
+  const hasSub=u=>data.points.some(p=>p.role==='sub'&&p.unitAssignment===u);
+  const use=role=>data.points.filter(p=>p.role===role&&!(role==='sub'&&(p.unitAssignment==='total'||(p.unitAssignment==='we23'&&hasSub('we2')&&hasSub('we3')))));
+  const lack=[];let estimated=false;
+  const sum=(role,label)=>{const ps=use(role);if(!ps.length){lack.push(label);return 0}
+    return ps.reduce((total,p)=>{const since=sinceOf(p,s);if(since&&since>end)return total;const se=series(data,p),a=at(se,`${year-1}-12-31`,since),b=at(se,end,since);
+      if(!a||!b){lack.push(p.name);return total}if([a,b].some(x=>x.how.includes('gerechnet')))estimated=true;return total+b.c-a.c},0)};
+  const pv=sum('pv','PV-Erzeugung'),grid=sum('grid','Netzbezug 1.8.0'),feed=sum('feed','Einspeisung 2.8.0');const headOk=!lack.length;
+  const sub=sum('sub','Unterzähler'),wall=year>=+s.wbDate.slice(0,4)?sum('wallbox','Wallbox'):0,common=sum('common','Allgemeinstrom');
+  const supply=pv+grid-feed,used=sub+wall+common,diff=supply-used,share=supply>0?diff/supply:0;
+  const emUse=em.filter(x=>+x.date.slice(0,4)===year).reduce((a,x)=>a+x.v[1],0);
+  const months=year>=2027?Array.from({length:12},(_,i)=>`${year}-${String(i+1).padStart(2,'0')}`).filter(m=>data.prices.some(p=>p.kind==='extern'&&p.from.slice(0,7)<=m)&&[...missing,...outs.map(o=>[o.from,o.to])].some(([a,b])=>a.slice(0,7)<=m&&b.slice(0,7)>=m)):[];
+  const line=(t,n)=><div className="row"><span>{t}</span><b>{fmt(n)} kWh</b></div>;
+  return <section className="box"><h2>Strombilanz {year}</h2>
+    {incomplete&&<p className="my-2 rounded-lg bg-sky-100 p-3">Energymanager-Daten lückenhaft – Bilanz über physische Hauptzähler berechnet{outs.length>0&&` (${outs.length} dokumentierte Ausfallzeiträume)`}.</p>}
+    {headOk?<>{line('PV-Erzeugung (Wechselrichter)',pv)}{line('+ Netzbezug 1.8.0',grid)}{line('− Einspeisung 2.8.0',feed)}{line('= im Haus verfügbar',supply)}</>:<p>Noch nicht berechenbar. Es fehlen Zähler oder bestätigte Stände.</p>}
+    {!lack.length&&<>{line('Unterzähler, Wallbox, Allgemeinstrom',used)}{line(`Differenz (${fmt(share*100)} %)`,diff)}
+      {(supply<0||Math.abs(share)>0.1)&&<p className="warn">Differenz über 10 %. Zählerstände und Zuordnungen prüfen. Speicherverluste erklären einen Teil.</p>}</>}
+    {lack.length>0&&<p className="warn">Unvollständig, deshalb keine Bewertung. Es fehlt: {lack.join(', ')}.</p>}
+    {estimated&&<p>Enthält hoch- oder zurückgerechnete Stände.</p>}
+    {!incomplete&&headOk&&<p className="mt-2">Vergleich Energymanager, Gesamtverbrauch: {fmt(emUse)} kWh.</p>}
+    {months.map(m=>{const p=data.prices.find(p=>p.kind==='extern'&&p.from.slice(0,7)===m);return <p key={m} className="warn">{m.slice(5)}/{m.slice(0,4)}: Energymanager-Lücke. {p?`Fallback: Monatsdurchschnittspreis ${fmt(p.ct)} ct/kWh.`:'Monatsdurchschnittspreis fehlt, bitte unter Strompreise erfassen.'}</p>})}
+  </section>}
+
+function Consumption({data,run,open,goSwap}){
+  const s=data.settings[0],[view,setView]=useState(0),[year,setYear]=useState(+today().slice(0,4)),[point,setPoint]=useState(''),[edit,setEdit]=useState(null),[preview,setPreview]=useState(null),[msg,setMsg]=useState('');
+  const em=data.readings.filter(r=>r.type==='em').sort((a,b)=>a.date.localeCompare(b.date)),outs=data.readings.filter(r=>r.type==='outage');
+  const photos=async e=>{const files=[...e.target.files];e.target.value='';const failed=[];let n=0;
+    for(const f of files){try{const p=await readPhoto(f),fileId=uid();await run([['put','files',{id:fileId,data:p.data,name:p.name}],['put','readings',{id:uid(),fileId,date:p.date,value:null,meterId:'',status:'draft'}]]);n++}catch(x){failed.push(f.name)}}
+    setMsg(`${n} Foto(s) als Entwurf gespeichert. Unten auf „Prüfen“ tippen.${failed.length?' Nicht lesbar: '+failed.join(', '):''}`)};
+  const csv=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;try{setPreview(parseCSV(await f.text(),s.wbDate));setMsg('')}catch(x){setMsg(x.message)}};
+  const list=meterReadings(data).filter(r=>(r.status!=='ok'||!r.date||+r.date.slice(0,4)===year)&&(!point||r.pointId===point)).sort((a,b)=>(b.date||'9').localeCompare(a.date||'9'));
+  const del=r=>confirm('Ablesung löschen?')&&run([['del','readings',r.id],...(r.fileId?[['del','files',r.fileId]]:[])]);
+  const yearList=Array.from({length:Math.max(+today().slice(0,4),2027)-2022},(_,i)=>2023+i);
+  const emYear=em.filter(x=>+x.date.slice(0,4)===year);
+  return <>
+    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3">{['Ablesungen','Energymanager','Stichtage','Bilanz'].map((t,i)=><button key={t} className={view===i?'btn':'sec'} onClick={()=>setView(i)}>{t}</button>)}</div>
+    <label className="block mb-3">Jahr<select value={year} onChange={e=>setYear(+e.target.value)}>{yearList.map(y=><option key={y}>{y}</option>)}</select></label>
+    {msg&&<p className="warn">{msg}</p>}
+    {view===0&&<section className="box">
+      <div className="flex flex-wrap gap-2 mb-3"><label className="btn flex items-center">Zählerfotos hochladen<input type="file" accept="image/*" multiple className="hidden" onChange={photos}/></label>
+        <button className="sec" onClick={()=>setEdit({id:uid(),date:today(),status:'draft'})}>Manuell erfassen</button></div>
+      <label>Messstelle<select value={point} onChange={e=>setPoint(e.target.value)}><option value="">Alle</option>{data.points.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+      <p className="my-2">Offene Entwürfe stehen in jedem Jahr in der Liste.</p>
+      {!list.length&&<p>Keine Ablesungen für diese Auswahl.</p>}
+      {list.map(r=>{const m=data.meters.find(x=>x.id===r.meterId),p=data.points.find(x=>x.id===m?.pointId);return <div key={r.id} className="row">
+        <div><b>{de(r.date)}: {fmt(r.value)} {p&&KINDS[p.kind][1]}</b><div>{m?`${p?.name} · ${m.serial}`:'Zähler nicht zugeordnet'}</div><div className={r.status==='ok'?'':'text-amber-800 font-semibold'}>{r.status==='ok'?'Bestätigt':'Ungeprüfter Entwurf'}</div></div>
+        <div className="flex gap-2"><button className="sec" onClick={()=>setEdit(r)}>{r.status==='ok'?'Ändern':'Prüfen'}</button><button className="sec" onClick={()=>del(r)}>Löschen</button></div></div>})}
+    </section>}
+    {view===1&&<section className="box">
+      <label className="btn inline-flex items-center mb-3">Solarwatt CSV importieren<input type="file" accept=".csv,text/csv" className="hidden" onChange={csv}/></label>
+      <p>Ergänzende Statistik. Abrechnungsgrundlage sind die geeichten Zähler, Einspeisung nur aus 2.8.0.</p>
+      <h2 className="mt-3">Summen {year}</h2>{sums(emYear).map((n,i)=><div key={i} className="row"><span>{EMNAMES[i]}</span><b>{fmt(n)} kWh</b></div>)}
+      <h2 className="mt-3">Ausfallzeiträume</h2><p>Vor dem {de(s.emDate)}: keine Energymanager-Daten.</p>
+      <p>Erkannt: {em.length?gapText(gaps(em,s.emDate,em[em.length-1].date)):'noch keine CSV importiert'}</p>
+      {outs.map(o=><div key={o.id} className="row"><span>Manuell: {de(o.from)} – {de(o.to)} {o.reason}</span><button className="sec" onClick={()=>confirm('Zeitraum löschen?')&&run([['del','readings',o.id]])}>Löschen</button></div>)}
+      <button className="sec mt-2" onClick={()=>open({title:'Ausfallzeitraum',init:{id:uid(),type:'outage'},fields:[['from','Von','date'],['to','Bis','date'],['reason','Grund']],onSave:async o=>{if(!o.from||!o.to||o.to<o.from)return'Gültigen Zeitraum eingeben.';await run([['put','readings',o]])}})}>Ausfallzeitraum hinzufügen</button>
+    </section>}
+    {view===2&&<><p className="mb-3">Verbrauch {year} = Stand 31.12.{year} minus Stand 31.12.{year-1}. So schließen die Jahre lückenlos an.</p>
+      {data.points.filter(p=>data.meters.some(m=>m.pointId===p.id)).map(p=>{const se=series(data,p),since=sinceOf(p,s),unit=KINDS[p.kind][1];
+        if(since&&since>`${year}-12-31`)return <section key={p.id} className="box"><b>{p.name}</b>: {year} noch nicht in Betrieb.</section>;
+        const a=at(se,`${year-1}-12-31`,since),b=at(se,`${year}-12-31`,since),n=days(since&&since>`${year}-01-01`?since:`${year-1}-12-31`,`${year}-12-31`);
+        const extra=[...data.prices.map(x=>x.from).filter(()=>p.kind==='power'),...se.meters.map(m=>m.removed).filter(Boolean)].filter(d=>d>`${year}-01-01`&&d<`${year}-12-31`);
+        const dates=[`${year}-01-01`,...[...new Set(extra)].sort(),`${year}-12-31`];
+        return <section key={p.id} className="box"><h2 className="!mb-1">{p.name}</h2>
+          {a&&b?<p><b>Verbrauch {year}: {fmt(b.c-a.c)} {unit}</b>, im Schnitt {fmt((b.c-a.c)/n)} je Tag</p>:<p>Zu wenig bestätigte Werte: mindestens zwei Stände nötig.</p>}
+          {dates.map(d=>{const x=at(se,d,since);return x&&<div key={d} className="row"><span>{de(d)}: <b>{fmt(x.value)} {unit}</b><br/>Zähler {x.serial}</span><span className="text-right">{x.how}<br/>{x.rate!=null&&`${fmt(x.rate)} ${unit} je Tag`}</span></div>})}
+          {p.role==='wallbox'&&emYear.length>0&&<p className="mt-2">Zum Vergleich Energymanager {year}: {fmt(sums(emYear)[5])} kWh (nur importierte Tage).</p>}
+        </section>})}
+      {!data.meters.length&&<p>Lege zuerst Zähler unter „Zähler & Messstellen“ an.</p>}</>}
+    {view===3&&<Balance data={data} year={year}/>}
+    {edit&&<Review data={data} r={edit} run={run} close={()=>setEdit(null)} goSwap={goSwap}/>}
+    {preview&&<div className="fixed inset-0 z-20 bg-slate-900/60 overflow-y-auto p-3"><div className="box max-w-xl mx-auto"><h2>CSV prüfen (noch nicht gespeichert)</h2>
+      <p>{de(preview[0].date)} bis {de(preview[preview.length-1].date)}, {preview.length} Tage mit Zeilen.</p>
+      {sums(preview).map((n,i)=><div key={i} className="row"><span>{EMNAMES[i]}</span><b>{fmt(n)} kWh</b></div>)}
+      <p className="warn">Ausfalltage: {gapText(gaps(preview,preview[0].date>s.emDate?preview[0].date:s.emDate,preview[preview.length-1].date))}</p>
+      <p>Bereits gespeicherte Tage werden ersetzt ({preview.filter(x=>em.some(e=>e.date===x.date)).length}).</p>
+      <div className="flex gap-2 mt-3"><button className="btn flex-1" onClick={async()=>{await run(preview.map(x=>['put','readings',x]));setPreview(null);setMsg('CSV gespeichert.')}}>Bestätigen & speichern</button><button className="sec flex-1" onClick={()=>setPreview(null)}>Verwerfen</button></div></div></div>}
+  </>}
+
 const TABS=['Jahresübersicht','Stammdaten & Strompreise','Zähler & Messstellen','Verbrauchserfassung','Kosten & Rechnungen','Abrechnungen'];
 function App(){
-  const [data,setData]=useState(null),[tab,setTab]=useState(1),[form,setForm]=useState(null),[msg,setMsg]=useState('');
+  const [data,setData]=useState(null),[tab,setTab]=useState(1),[form,setForm]=useState(null),[msg,setMsg]=useState(''),[swapId,setSwap]=useState(null);
   const refresh=async()=>setData(await loadAll());
   const run=async ops=>{try{await tx(ops);await refresh()}catch(e){setMsg('Speichern fehlgeschlagen: '+e?.message);throw e}};
   useEffect(()=>{(async()=>{try{navigator.storage?.persist?.();let d=await loadAll();if(!d.settings.length){await tx(seed());d=await loadAll()}setData(d)}catch(e){setMsg('Der lokale Speicher ist nicht verfügbar (privates Surfen?). '+e?.message)}})()},[]);
@@ -235,7 +416,7 @@ function App(){
       if(!confirm('Alle Daten auf diesem iPad durch das Backup ersetzen?'))return;
       await run(STORES.flatMap(s=>[['clear',s],...b.data[s].map(v=>['put',s,v])]));setMsg('Backup geladen.')}catch(err){setMsg('Backup nicht geladen: '+err.message)}};
   if(!data)return <p className="p-6">{msg||'Daten werden geladen.'}</p>;
-  const planned={3:'Ablesungen mit Foto, Prüfansicht, Plausibilitätswarnungen und Stichtagswerte.',4:'Rechnungen als PDF mit Prüfansicht.',5:'Betriebs- und Heizkosten sowie interne Stromabrechnung als getrennte A4-Dokumente.'};
+  const planned={4:'Rechnungen als PDF mit Prüfansicht.',5:'Betriebs- und Heizkosten sowie interne Stromabrechnung als getrennte A4-Dokumente.'};
   return <div className="max-w-7xl mx-auto p-3">
     <header className="flex flex-wrap justify-between items-center gap-2 mb-3"><h1 className="text-2xl font-bold">Nebenkosten-Abrechnung</h1>
       <div className="flex flex-wrap gap-2"><button className="btn" onClick={backup}>Backup speichern (JSON)</button>
@@ -245,7 +426,8 @@ function App(){
       <nav className="grid grid-cols-2 md:grid-cols-3 lg:flex lg:flex-col gap-2 mb-4 lg:w-60 lg:shrink-0 lg:self-start">{TABS.map((t,i)=><button key={t} className={(tab===i?'btn':'sec')+' min-h-[56px]'} onClick={()=>setTab(i)}>{t}</button>)}</nav>
       <main className="flex-1 min-w-0">
         {tab===1&&<Master data={data} run={run} open={setForm}/>}
-        {tab===2&&<Meters data={data} run={run} open={setForm}/>}
+        {tab===2&&<Meters data={data} run={run} open={setForm} swapId={swapId} clearSwap={()=>setSwap(null)}/>}
+        {tab===3&&<Consumption data={data} run={run} open={setForm} goSwap={id=>{setSwap(id);setTab(2)}}/>}
         {tab===0&&<section className="box"><h2>Jahresübersicht ab 2023</h2>{Array.from({length:+today().slice(0,4)-2022},(_,i)=>2023+i).map(y=><div key={y} className="row"><b>{y}</b><span>Noch keine Abrechnung{data.prices.some(p=>p.history.some(h=>h.years.includes(y)&&h.old!=null))&&', Strompreis rückwirkend geändert'}</span></div>)}</section>}
         {planned[tab]&&<section className="box"><h2>{TABS[tab]}</h2><p>Folgt in einer späteren Ausbaustufe: {planned[tab]}</p></section>}
       </main></div>
