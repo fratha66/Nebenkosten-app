@@ -108,6 +108,7 @@ function Advances({unit,run,open}){
 
 
 const KINDS={heat:['Wärmemenge Heizung','kWh'],hot:['Wärmemenge Warmwasser','kWh'],cold:['Wasser kalt','m³'],warm:['Wasser warm','m³'],gas:['Gas','m³'],power:['Strom','kWh']};
+const unitOf=p=>!p?'':(p.kind==='heat'||p.kind==='hot')&&p.uom==='MWh'?'MWh':KINDS[p.kind][1];
 const ROLES={grid:'Hauptzähler Netzbezug (1.8.0)',feed:'Netzeinspeisung (2.8.0)',pv:'PV-Erzeugung / Energymanager',wallbox:'Wallbox-Zähler',common:'Allgemeinstrom',sub:'Wohnungs-Unterzähler'};
 const UNITS={'':'–',we1:'WE 1',we2:'WE 2',we3:'WE 3 Praxis'};
 
@@ -201,13 +202,13 @@ function Meters({data,run,open,swapId,clearSwap}){
       if(e)return e;await run([['put','meters',a],['put','meters',n]])}});
   const editPoint=p=>open({title:p?'Messstelle bearbeiten':'Neue Messstelle',init:p||{id:uid(),kind:'power',role:'common',unit:'',unitAssignment:'total'},
     note:'Die Stromrolle zählt nur bei der Art „Strom“, die Wallbox-Zuordnung nur beim Wallbox-Zähler.',
-    fields:[['name','Name'],['kind','Zählerart','sel',Object.fromEntries(Object.entries(KINDS).map(([k,v])=>[k,v[0]]))],['role','Stromrolle','sel',{'':'–',...ROLES}],['unitAssignment','Zuordnung Wohneinheit','sel',ASSIGN],['unit','Wallbox-Zuordnung','sel',UNITS]],
+    fields:[['name','Name'],['kind','Zählerart','sel',Object.fromEntries(Object.entries(KINDS).map(([k,v])=>[k,v[0]]))],['role','Stromrolle','sel',{'':'–',...ROLES}],['unitAssignment','Zuordnung Wohneinheit','sel',ASSIGN],['unit','Wallbox-Zuordnung','sel',UNITS],['uom','Einheit Wärmemenge (Werte werden nicht umgerechnet)','sel',{'':'kWh',MWh:'MWh'}]],
     onSave:async o=>{if(!o.name)return'Name eingeben.';if(o.kind!=='power')o.role='';else{if(!o.role)return'Stromrolle wählen.';}if(o.role!=='wallbox')o.unit='';await run([['put','points',o]])}});
   useEffect(()=>{const p=data.points.find(x=>x.id===swapId),a=p&&of(p.id).find(m=>!m.removed);if(a)swap(p,a);if(swapId)clearSwap()},[]);
   return <>
     <button className="btn mb-4" onClick={()=>editPoint()}>Messstelle hinzufügen</button>
     <div className="grid xl:grid-cols-2 gap-x-4">{Object.keys(KINDS).flatMap(k=>data.points.filter(p=>p.kind===k).sort((a,b)=>a.name.localeCompare(b.name))).map(p=>{
-      const ms=of(p.id),active=ms.find(m=>!m.removed),unit=KINDS[p.kind][1],since=p.role==='wallbox'?s.wbDate:p.role==='pv'?s.pvDate:null;
+      const ms=of(p.id),active=ms.find(m=>!m.removed),unit=unitOf(p),since=p.role==='wallbox'?s.wbDate:p.role==='pv'?s.pvDate:null;
       const done=ms.filter(m=>m.end!=null).reduce((a,m)=>a+m.end-m.start,0);
       return <section key={p.id} className="box">
         <h2 className="!mb-1">{p.name}</h2><p>{KINDS[p.kind][0]}{p.role&&', '+ROLES[p.role]}</p><p>Zuordnung Wohneinheit: <b>{ASSIGN[p.unitAssignment]}</b></p>{p.unit&&<p>Wallbox-Zuordnung: <b>{UNITS[p.unit]}</b></p>}
@@ -291,7 +292,7 @@ function Review({data,r,run,close,goSwap}){
       <label className="block mb-3">Messstelle / Zähler_ID<select value={v.meterId} onChange={set('meterId')}><option value="">Bitte wählen</option>
         {data.meters.map(x=>{const p=data.points.find(p=>p.id===x.pointId);return <option key={x.id} value={x.id}>{p?.name} · {x.serial}{x.removed?' (ausgebaut)':''}</option>})}</select></label>
       <label className="block mb-3">Ablesedatum<input type="date" value={v.date} onChange={set('date')}/></label>
-      <label className="block mb-3">Zählerstand {m&&'('+KINDS[data.points.find(p=>p.id===m.pointId)?.kind]?.[1]+')'}<input inputMode="decimal" value={v.value} onChange={set('value')}/></label>
+      <label className="block mb-3">Zählerstand {m&&'('+unitOf(data.points.find(p=>p.id===m.pointId))+')'}<input inputMode="decimal" value={v.value} onChange={set('value')}/></label>
       {w.map(t=><p key={t} className="warn">{t}</p>)}
       {lower&&m&&!m.removed&&<button className="sec w-full mb-2" onClick={async()=>{await run([['put','readings',{...r,meterId:v.meterId,date:v.date,value,status:'draft'}]]);close();goSwap(m.pointId)}}>Zählerwechsel dokumentieren</button>}
       {err&&<p className="warn">{err}</p>}
@@ -345,31 +346,54 @@ function Balance({data,year}){
     {months.map(m=>{const p=data.prices.find(p=>p.kind==='extern'&&p.from.slice(0,7)===m);return <p key={m} className="warn">{m.slice(5)}/{m.slice(0,4)}: Energymanager-Lücke. {p?`Fallback: Monatsdurchschnittspreis ${fmt(p.ct)} ct/kWh.`:'Monatsdurchschnittspreis fehlt, bitte unter Strompreise erfassen.'}</p>})}
   </section>}
 
+function History({data,onEdit,onDelete}){
+  const [pf,setPf]=useState(''),[yf,setYf]=useState(''),[newest,setNewest]=useState(true),[photo,setPhoto]=useState(null);
+  const all=meterReadings(data).map(r=>{const m=data.meters.find(x=>x.id===r.meterId),p=data.points.find(x=>x.id===(m?m.pointId:r.pointId));
+    let diff=null,prev=null;
+    if(m&&r.date&&r.value!=null){const before=[{d:m.installed,v:m.start},...meterReadings(data).filter(x=>x.id!==r.id&&x.meterId===m.id&&x.status==='ok').map(x=>({d:x.date,v:x.value}))].filter(x=>x.d<r.date).sort((a,b)=>a.d.localeCompare(b.d));
+      prev=before[before.length-1];if(prev)diff=r.value-prev.v}
+    return {r,m,p,prev,diff,file:data.files.find(f=>f.id===r.fileId)}});
+  const now=+today().slice(0,4),years=[...new Set([...Array.from({length:now-2022},(_,i)=>2023+i),...all.filter(x=>x.r.date).map(x=>+x.r.date.slice(0,4))])].sort();
+  const rows=all.filter(x=>(!pf||x.p?.id===pf)&&(!yf||!x.r.date||x.r.date.startsWith(yf))).sort((a,b)=>(newest?-1:1)*(a.r.date||'9999').localeCompare(b.r.date||'9999'));
+  const sel=p=>data.meters.filter(m=>m.pointId===p.id).map(m=>m.serial).join(', ');
+  return <section className="box"><h2>Gespeicherte Zählerstände</h2>
+    <div className="grid sm:grid-cols-2 gap-3">
+      <label>Messstelle / Zähler<select value={pf} onChange={e=>setPf(e.target.value)}><option value="">Alle Messstellen</option>{data.points.map(p=><option key={p.id} value={p.id}>{p.name}{sel(p)&&` (${sel(p)})`}</option>)}</select></label>
+      <label>Jahr<select value={yf} onChange={e=>setYf(e.target.value)}><option value="">Alle Jahre</option>{years.map(y=><option key={y} value={y}>{y}</option>)}</select></label></div>
+    <div className="flex flex-wrap justify-between items-center gap-2 my-3"><b>{rows.length} {rows.length===1?'Ablesung':'Ablesungen'} gefunden</b>
+      <button className="sec" onClick={()=>setNewest(!newest)}>{newest?'Neueste zuerst':'Älteste zuerst'}</button></div>
+    {rows.length>0&&<div className="overflow-x-auto"><table className="w-full text-left text-[15px]">
+      <thead><tr>{['Datum','Messstelle & Zähler_ID','Stand','Differenz','Foto','Status','Aktionen'].map(h=><th key={h} className="p-2 whitespace-nowrap">{h}</th>)}</tr></thead>
+      <tbody>{rows.map(({r,m,p,prev,diff,file})=><tr key={r.id} className="border-t border-slate-200 align-top">
+        <td className="p-2">{de(r.date)}</td>
+        <td className="p-2 min-w-[11rem]"><b>{p?.name||'Nicht zugeordnet'}</b><div>{m?.serial}</div><div className="text-slate-600">{p&&ASSIGN[p.unitAssignment]}</div></td>
+        <td className="p-2 whitespace-nowrap">{fmt(r.value)} {unitOf(p)}</td>
+        <td className={'p-2 whitespace-nowrap'+(diff<0?' text-red-700 font-semibold':'')}>{diff==null?'–':<>{fmt(diff)} {unitOf(p)}<div className="text-slate-600">seit {de(prev.d)}</div></>}</td>
+        <td className="p-2">{file?<button aria-label="Foto ansehen" className="w-14 h-14" onClick={()=>setPhoto(file)}><img src={file.data} alt="Foto ansehen" className="w-14 h-14 object-cover rounded"/></button>:'–'}</td>
+        <td className={'p-2'+(r.status==='ok'?'':' text-amber-800 font-semibold')}>{r.status==='ok'?'Geprüft':'Entwurf'}</td>
+        <td className="p-2"><div className="flex gap-2"><button className="sec" onClick={()=>onEdit(r)}>Bearbeiten</button><button className="sec" onClick={()=>onDelete(r)}>Löschen</button></div></td></tr>)}</tbody></table></div>}
+    {photo&&<div className="fixed inset-0 z-20 bg-slate-900 overflow-auto p-3"><button className="sec mb-3" onClick={()=>setPhoto(null)}>Schließen</button><img src={photo.data} alt="Zählerfoto" className="mx-auto max-w-full"/></div>}
+  </section>}
+
 function Consumption({data,run,open,goSwap}){
-  const s=data.settings[0],[view,setView]=useState(0),[year,setYear]=useState(+today().slice(0,4)),[point,setPoint]=useState(''),[edit,setEdit]=useState(null),[preview,setPreview]=useState(null),[msg,setMsg]=useState('');
+  const s=data.settings[0],[view,setView]=useState(0),[year,setYear]=useState(+today().slice(0,4)),[edit,setEdit]=useState(null),[preview,setPreview]=useState(null),[msg,setMsg]=useState('');
   const em=data.readings.filter(r=>r.type==='em').sort((a,b)=>a.date.localeCompare(b.date)),outs=data.readings.filter(r=>r.type==='outage');
   const photos=async e=>{const files=[...e.target.files];e.target.value='';const failed=[];let n=0;
     for(const f of files){try{const p=await readPhoto(f),fileId=uid();await run([['put','files',{id:fileId,data:p.data,name:p.name}],['put','readings',{id:uid(),fileId,date:p.date,value:null,meterId:'',status:'draft'}]]);n++}catch(x){failed.push(f.name)}}
-    setMsg(`${n} Foto(s) als Entwurf gespeichert. Unten auf „Prüfen“ tippen.${failed.length?' Nicht lesbar: '+failed.join(', '):''}`)};
+    setMsg(`${n} Foto(s) als Entwurf gespeichert. Unten beim Entwurf auf „Bearbeiten“ tippen.${failed.length?' Nicht lesbar: '+failed.join(', '):''}`)};
   const csv=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;try{setPreview(parseCSV(await f.text(),s.wbDate));setMsg('')}catch(x){setMsg(x.message)}};
-  const list=meterReadings(data).filter(r=>(r.status!=='ok'||!r.date||+r.date.slice(0,4)===year)&&(!point||r.pointId===point)).sort((a,b)=>(b.date||'9').localeCompare(a.date||'9'));
-  const del=r=>confirm('Ablesung löschen?')&&run([['del','readings',r.id],...(r.fileId?[['del','files',r.fileId]]:[])]);
+  const del=r=>confirm(`Ablesung vom ${de(r.date)} (Stand ${fmt(r.value)}) wirklich löschen?`)&&run([['del','readings',r.id],...(r.fileId?[['del','files',r.fileId]]:[])]);
   const yearList=Array.from({length:Math.max(+today().slice(0,4),2027)-2022},(_,i)=>2023+i);
   const emYear=em.filter(x=>+x.date.slice(0,4)===year);
   return <>
     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3">{['Ablesungen','Energymanager','Stichtage','Bilanz'].map((t,i)=><button key={t} className={view===i?'btn':'sec'} onClick={()=>setView(i)}>{t}</button>)}</div>
-    <label className="block mb-3">Jahr<select value={year} onChange={e=>setYear(+e.target.value)}>{yearList.map(y=><option key={y}>{y}</option>)}</select></label>
+    {view!==0&&<label className="block mb-3">Jahr<select value={year} onChange={e=>setYear(+e.target.value)}>{yearList.map(y=><option key={y}>{y}</option>)}</select></label>}
     {msg&&<p className="warn">{msg}</p>}
     {view===0&&<section className="box">
       <div className="flex flex-wrap gap-2 mb-3"><label className="btn flex items-center">Zählerfotos hochladen<input type="file" accept="image/*" multiple className="hidden" onChange={photos}/></label>
         <button className="sec" onClick={()=>setEdit({id:uid(),date:today(),status:'draft'})}>Manuell erfassen</button></div>
-      <label>Messstelle<select value={point} onChange={e=>setPoint(e.target.value)}><option value="">Alle</option>{data.points.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
-      <p className="my-2">Offene Entwürfe stehen in jedem Jahr in der Liste.</p>
-      {!list.length&&<p>Keine Ablesungen für diese Auswahl.</p>}
-      {list.map(r=>{const m=data.meters.find(x=>x.id===r.meterId),p=data.points.find(x=>x.id===m?.pointId);return <div key={r.id} className="row">
-        <div><b>{de(r.date)}: {fmt(r.value)} {p&&KINDS[p.kind][1]}</b><div>{m?`${p?.name} · ${m.serial}`:'Zähler nicht zugeordnet'}</div><div className={r.status==='ok'?'':'text-amber-800 font-semibold'}>{r.status==='ok'?'Bestätigt':'Ungeprüfter Entwurf'}</div></div>
-        <div className="flex gap-2"><button className="sec" onClick={()=>setEdit(r)}>{r.status==='ok'?'Ändern':'Prüfen'}</button><button className="sec" onClick={()=>del(r)}>Löschen</button></div></div>})}
     </section>}
+    {view===0&&<History data={data} onEdit={setEdit} onDelete={del}/>}
     {view===1&&<section className="box">
       <label className="btn inline-flex items-center mb-3">Solarwatt CSV importieren<input type="file" accept=".csv,text/csv" className="hidden" onChange={csv}/></label>
       <p>Ergänzende Statistik. Abrechnungsgrundlage sind die geeichten Zähler, Einspeisung nur aus 2.8.0.</p>
@@ -380,7 +404,7 @@ function Consumption({data,run,open,goSwap}){
       <button className="sec mt-2" onClick={()=>open({title:'Ausfallzeitraum',init:{id:uid(),type:'outage'},fields:[['from','Von','date'],['to','Bis','date'],['reason','Grund']],onSave:async o=>{if(!o.from||!o.to||o.to<o.from)return'Gültigen Zeitraum eingeben.';await run([['put','readings',o]])}})}>Ausfallzeitraum hinzufügen</button>
     </section>}
     {view===2&&<><p className="mb-3">Verbrauch {year} = Stand 31.12.{year} minus Stand 31.12.{year-1}. So schließen die Jahre lückenlos an.</p>
-      {data.points.filter(p=>data.meters.some(m=>m.pointId===p.id)).map(p=>{const se=series(data,p),since=sinceOf(p,s),unit=KINDS[p.kind][1];
+      {data.points.filter(p=>data.meters.some(m=>m.pointId===p.id)).map(p=>{const se=series(data,p),since=sinceOf(p,s),unit=unitOf(p);
         if(since&&since>`${year}-12-31`)return <section key={p.id} className="box"><b>{p.name}</b>: {year} noch nicht in Betrieb.</section>;
         const a=at(se,`${year-1}-12-31`,since),b=at(se,`${year}-12-31`,since),n=days(since&&since>`${year}-01-01`?since:`${year-1}-12-31`,`${year}-12-31`);
         const extra=[...data.prices.map(x=>x.from).filter(()=>p.kind==='power'),...se.meters.map(m=>m.removed).filter(Boolean)].filter(d=>d>`${year}-01-01`&&d<`${year}-12-31`);
