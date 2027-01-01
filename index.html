@@ -31,6 +31,7 @@
 <script src="https://cdn.tailwindcss.com/3.4.17"></script>
 <script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.26.4/babel.min.js"></script>
 <style type="text/tailwindcss">
   body{ @apply bg-slate-100 text-slate-900 text-[17px]; -webkit-tap-highlight-color:transparent; padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom) }
@@ -329,16 +330,29 @@ function Review({data,r,run,close,goSwap}){
 
 /* Solarwatt CSV */
 function splitLine(line,d){const out=[''];let q=false;for(const ch of line){if(ch==='"')q=!q;else if(ch===d&&!q)out.push('');else out[out.length-1]+=ch}return out.map(x=>x.trim())}
-function parseCSV(text,wbDate){const lines=text.replace(/^\uFEFF/,'').split(/\r?\n/).filter(l=>l.trim());if(lines.length<2)throw new Error('Die Datei enthält keine Daten.');
-  const d=lines[0].split(';').length>lines[0].split(',').length?';':',';const head=splitLine(lines[0],d),rows=lines.slice(1).map(l=>splitLine(l,d));
-  const need=['Timestamp',...EMCOLS],idx=need.map(n=>head.indexOf(n)),missing=need.filter((n,i)=>idx[i]<0);if(missing.length)throw new Error('Spalten fehlen: '+missing.join(', '));
-  const german=rows.slice(0,500).some(r=>idx.slice(1).some(i=>/\d,\d/.test(r[i]||'')))||d===';';
-  const num=s=>{if(!s)return 0;const n=Number(german?s.replace(/\./g,'').replace(',','.'):s);if(!isFinite(n))throw new Error('Unlesbare Zahl: '+s);return n};
-  const out={};rows.forEach((r,line)=>{const t=r[idx[0]]||'';let m,date;
-    if(m=t.match(/^(\d{4})-(\d\d)-(\d\d)/))date=`${m[1]}-${m[2]}-${m[3]}`;else if(m=t.match(/^(\d\d)\.(\d\d)\.(\d{4})/))date=`${m[3]}-${m[2]}-${m[1]}`;else throw new Error(`Zeile ${line+2}: Zeitstempel „${t}“ nicht erkannt.`);
+/* Gemeinsame Auswertung für CSV und Excel. table = Zeilen mit Zellen (Text oder Zahl) */
+function tableToDays(table,wbDate,semicolon){
+  const h=table.findIndex(r=>r.some(c=>String(c).trim()==='Timestamp'));if(h<0)throw new Error('Spalte „Timestamp“ nicht gefunden.');
+  const head=table[h].map(c=>String(c).trim()),rows=table.slice(h+1).filter(r=>r.some(c=>c!==''&&c!=null));
+  const idx=EMCOLS.map(n=>head.indexOf(n)),missing=EMCOLS.filter((n,i)=>idx[i]<0);
+  if(missing.length===EMCOLS.length)throw new Error('Keine der Energiespalten gefunden.');if(!rows.length)throw new Error('Die Datei enthält keine Daten.');
+  const german=semicolon||rows.slice(0,500).some(r=>idx.some(i=>typeof r[i]==='string'&&/\d,\d/.test(r[i])));
+  const num=c=>{if(typeof c==='number')return c;const t=String(c??'').trim();if(!t)return 0;const n=Number(german?t.replace(/\./g,'').replace(',','.'):t);if(!isFinite(n))throw new Error('Unlesbare Zahl: '+t);return n};
+  const toDate=c=>{if(typeof c==='number'&&c>20000&&c<80000){const x=XLSX.SSF.parse_date_code(c+1e-6);return `${x.y}-${String(x.m).padStart(2,'0')}-${String(x.d).padStart(2,'0')}`}
+    const t=String(c??'').trim();let m;if(m=t.match(/^(\d{4})-(\d\d)-(\d\d)/))return `${m[1]}-${m[2]}-${m[3]}`;if(m=t.match(/^(\d\d)\.(\d\d)\.(\d{4})/))return `${m[3]}-${m[2]}-${m[1]}`;return null};
+  const out={},ts=head.indexOf('Timestamp');rows.forEach((r,line)=>{const date=toDate(r[ts]);if(!date)throw new Error(`Datenzeile ${line+1}: Zeitstempel „${r[ts]??''}“ nicht erkannt.`);
     const o=out[date]||(out[date]={id:'em-'+date,type:'em',date,v:[0,0,0,0,0,0]});
-    idx.slice(1).forEach((i,k)=>{if(k===5&&date<wbDate)return;o.v[k]+=num(r[i])/1000})});
-  return Object.values(out).sort((a,b)=>a.date.localeCompare(b.date))}
+    idx.forEach((i,k)=>{if(i<0||(k===5&&date<wbDate))return;o.v[k]+=num(r[i])/1000})});
+  const list=Object.values(out).sort((a,b)=>a.date.localeCompare(b.date));list.missing=missing;return list}
+function parseCSV(text,wbDate){const lines=text.replace(/^\uFEFF/,'').split(/\r?\n/).filter(l=>l.trim());if(lines.length<2)throw new Error('Die Datei enthält keine Daten.');
+  const d=lines[0].split(';').length>lines[0].split(',').length?';':',';return tableToDays(lines.map(l=>splitLine(l,d)),wbDate,d===';')}
+async function parseImport(file,wbDate){const buf=await file.arrayBuffer(),b=new Uint8Array(buf,0,Math.min(2,buf.byteLength));
+  const excel=(b[0]===0x50&&b[1]===0x4B)||(b[0]===0xD0&&b[1]===0xCF);if(!excel)return parseCSV(new TextDecoder().decode(buf),wbDate);
+  if(!window.XLSX)throw new Error('Excel-Bibliothek nicht geladen. Internetverbindung prüfen und Seite neu laden.');
+  const wb=XLSX.read(buf,{type:'array'}),table=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,raw:true,defval:''});
+  /* CSV, die Excel ungetrennt in Spalte A gespeichert hat */
+  if(table.length&&table[0].filter(c=>c!=='').length===1&&/[;,]/.test(table[0][0]))return parseCSV(table.map(r=>r.join(',')).join('\n'),wbDate);
+  return tableToDays(table,wbDate,false)}
 function gaps(list,from,to){const ok=new Set(list.filter(x=>x.v[0]!==0&&x.v[1]!==0).map(x=>x.date)),res=[];
   for(let d=from;d<=to;d=addDays(d,1))if(!ok.has(d)){const l=res[res.length-1];if(l&&addDays(l[1],1)===d)l[1]=d;else res.push([d,d])}return res}
 const gapText=g=>g.map(([a,b])=>a===b?de(a):`${de(a)} – ${de(b)}`).join('; ')||'keine';
@@ -410,7 +424,7 @@ function Consumption({data,run,open,goSwap}){
   const photos=async e=>{const files=[...e.target.files];e.target.value='';const failed=[];let n=0;
     for(const f of files){try{const p=await readPhoto(f),fileId=uid();await run([['put','files',{id:fileId,data:p.data,name:p.name}],['put','readings',{id:uid(),fileId,date:p.date,value:null,meterId:'',status:'draft'}]]);n++}catch(x){failed.push(f.name)}}
     setMsg(`${n} Foto(s) als Entwurf gespeichert. Unten beim Entwurf auf „Bearbeiten“ tippen.${failed.length?' Nicht lesbar: '+failed.join(', '):''}`)};
-  const csv=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;try{setPreview(parseCSV(await f.text(),s.wbDate));setMsg('')}catch(x){setMsg(x.message)}};
+  const csv=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;try{setPreview(await parseImport(f,s.wbDate));setMsg('')}catch(x){setMsg(x.message)}};
   const del=r=>confirm(`Ablesung vom ${de(r.date)} (Stand ${fmt(r.value)}) wirklich löschen?`)&&run([['del','readings',r.id],...(r.fileId?[['del','files',r.fileId]]:[])]);
   const yearList=Array.from({length:Math.max(+today().slice(0,4),2027)-2022},(_,i)=>2023+i);
   const emYear=em.filter(x=>+x.date.slice(0,4)===year);
@@ -424,7 +438,7 @@ function Consumption({data,run,open,goSwap}){
     </section>}
     {view===0&&<History data={data} onEdit={setEdit} onDelete={del}/>}
     {view===1&&<section className="box">
-      <label className="btn inline-flex items-center mb-3">Solarwatt CSV importieren<input type="file" accept=".csv,text/csv" className="hidden" onChange={csv}/></label>
+      <label className="btn inline-flex items-center mb-3">Solarwatt CSV / Excel importieren<input type="file" accept=".csv,.xlsx,.xls,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" onChange={csv}/></label>
       <p>Ergänzende Statistik. Abrechnungsgrundlage sind die geeichten Zähler, Einspeisung nur aus 2.8.0.</p>
       <h2 className="mt-3">Summen {year}</h2>{sums(emYear).map((n,i)=><div key={i} className="row"><span>{EMNAMES[i]}</span><b>{fmt(n)} kWh</b></div>)}
       <h2 className="mt-3">Ausfallzeiträume</h2><p>Vor dem {de(s.emDate)}: keine Energymanager-Daten.</p>
@@ -446,12 +460,13 @@ function Consumption({data,run,open,goSwap}){
       {!data.meters.length&&<p>Lege zuerst Zähler unter „Zähler & Messstellen“ an.</p>}</>}
     {view===3&&<Balance data={data} year={year}/>}
     {edit&&<Review data={data} r={edit} run={run} close={()=>setEdit(null)} goSwap={goSwap}/>}
-    {preview&&<div className="fixed inset-0 z-20 bg-slate-900/60 overflow-y-auto p-3"><div className="box max-w-xl mx-auto"><h2>CSV prüfen (noch nicht gespeichert)</h2>
+    {preview&&<div className="fixed inset-0 z-20 bg-slate-900/60 overflow-y-auto p-3"><div className="box max-w-xl mx-auto"><h2>Import prüfen (noch nicht gespeichert)</h2>
+      {preview.missing.length>0&&<p className="warn">Fehlende Spalten, mit 0 vorbelegt: {preview.missing.join(', ')}. Bereits gespeicherte Werte dieser Tage werden damit überschrieben.</p>}
       <p>{de(preview[0].date)} bis {de(preview[preview.length-1].date)}, {preview.length} Tage mit Zeilen.</p>
       {sums(preview).map((n,i)=><div key={i} className="row"><span>{EMNAMES[i]}</span><b>{fmt(n)} kWh</b></div>)}
       <p className="warn">Ausfalltage: {gapText(gaps(preview,preview[0].date>s.emDate?preview[0].date:s.emDate,preview[preview.length-1].date))}</p>
       <p>Bereits gespeicherte Tage werden ersetzt ({preview.filter(x=>em.some(e=>e.date===x.date)).length}).</p>
-      <div className="flex gap-2 mt-3"><button className="btn flex-1" onClick={async()=>{await run(preview.map(x=>['put','readings',x]));setPreview(null);setMsg('CSV gespeichert.')}}>Bestätigen & speichern</button><button className="sec flex-1" onClick={()=>setPreview(null)}>Verwerfen</button></div></div></div>}
+      <div className="flex gap-2 mt-3"><button className="btn flex-1" onClick={async()=>{await run(preview.map(x=>['put','readings',x]));setPreview(null);setMsg('Import gespeichert.')}}>Bestätigen & speichern</button><button className="sec flex-1" onClick={()=>setPreview(null)}>Verwerfen</button></div></div></div>}
   </>}
 
 const TABS=['Jahresübersicht','Stammdaten & Strompreise','Zähler & Messstellen','Verbrauchserfassung','Kosten & Rechnungen','Abrechnungen'];
