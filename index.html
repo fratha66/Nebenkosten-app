@@ -263,8 +263,13 @@ async function readPhoto(f){const head=new TextDecoder('latin1').decode(await f.
     const k=Math.min(1,1600/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=img.width*k;c.height=img.height*k;c.getContext('2d').drawImage(img,0,0,c.width,c.height);
     return {date,data:c.toDataURL('image/jpeg',0.8),name:f.name}}finally{URL.revokeObjectURL(url)}}
 
+/* TT.MM.JJJJ, auch mit Komma, / oder - sowie TTMMJJJJ; ungültig ergibt '' */
+function parseDate(t){const m=t.trim().match(/^(\d{1,2})[.,\/-](\d{1,2})[.,\/-](\d{4}|\d{2})$/)||t.trim().match(/^(\d\d)(\d\d)(\d{4})$/);if(!m)return'';
+  const y=m[3].length===2?'20'+m[3]:m[3],iso=`${y}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
+  return y.startsWith('20')&&!isNaN(ms(iso))&&new Date(ms(iso)).toISOString().slice(0,10)===iso?iso:''}
+
 function Review({data,r,run,close,goSwap}){
-  const [v,setV]=useState({meterId:r.meterId||'',date:r.date||'',value:r.value!=null?String(r.value).replace('.',','):''}),[zoom,setZoom]=useState(100),[err,setErr]=useState('');
+  const [v,setV]=useState({meterId:r.meterId||'',date:r.date||'',value:r.value!=null?String(r.value).replace('.',','):''}),[zoom,setZoom]=useState(100),[err,setErr]=useState(''),[dt,setDt]=useState(r.date?de(r.date):'');
   const file=data.files.find(f=>f.id===r.fileId),value=parse(v.value),m=data.meters.find(x=>x.id===v.meterId);
   const {w,lower}=warnings(data,r.id,v.meterId,v.date,value);
   const set=k=>e=>setV({...v,[k]:e.target.value});
@@ -276,7 +281,8 @@ function Review({data,r,run,close,goSwap}){
     if(!hit)return setErr(`Für ${to==='grid'?'1.8.0':'2.8.0'} ist an diesem Datum kein Zähler angelegt. Bitte unter „Zähler & Messstellen“ anlegen.`);
     setErr('');setV({...v,meterId:hit.id})};
   if(m&&((role==='grid'&&m.serial.endsWith('2.8.0'))||(role==='feed'&&m.serial.endsWith('1.8.0'))))w.push('Die Endung der Zähler_ID passt nicht zur Messstelle (1.8.0 = Bezug, 2.8.0 = Einspeisung).');
-  const save=async status=>{if(value!=null&&(!isFinite(value)||value<0))return setErr('Zählerstand als Zahl eingeben.');
+  const save=async status=>{if(dt.trim()&&!v.date)return setErr('Datum bitte als TT.MM.JJJJ eingeben.');
+    if(value!=null&&(!isFinite(value)||value<0))return setErr('Zählerstand als Zahl eingeben.');
     if(status==='ok'){if(!m||!v.date||value==null)return setErr('Zähler, Datum und Stand sind zum Bestätigen nötig.');
       if(meterReadings(data).some(x=>x.id!==r.id&&x.status==='ok'&&x.meterId===m.id&&x.date===v.date))return setErr('Für diesen Tag gibt es schon eine bestätigte Ablesung.');
       if(w.length&&!confirm('Trotz Warnung bestätigen?\n'+w.join('\n')))return}
@@ -290,8 +296,11 @@ function Review({data,r,run,close,goSwap}){
         <div className="grid grid-cols-2 gap-2">{[['grid','1.8.0 (Bezug)'],['feed','2.8.0 (Einspeisung)']].map(([k,t])=><button key={k} aria-pressed={role===k} className={role===k?'btn':'sec'} onClick={()=>pick(k)}>{t}</button>)}</div>
         <p className="warn !mb-0">Nur die <b>obere Hauptzeile (kWh)</b> übernehmen. Die untere Zeile (W) ist die Momentanleistung und kein Zählerstand.</p></div>}
       <label className="block mb-3">Messstelle / Zähler_ID<select value={v.meterId} onChange={set('meterId')}><option value="">Bitte wählen</option>
-        {data.meters.map(x=>{const p=data.points.find(p=>p.id===x.pointId);return <option key={x.id} value={x.id}>{p?.name} · {x.serial}{x.removed?' (ausgebaut)':''}</option>})}</select></label>
-      <label className="block mb-3">Ablesedatum<input type="date" value={v.date} onChange={set('date')}/></label>
+        {[...data.meters].sort((a,b)=>{const n=x=>(data.points.find(p=>p.id===x.pointId)?.name||'')+' · '+x.serial;return n(a).localeCompare(n(b),'de',{numeric:true})}).map(x=>{const p=data.points.find(p=>p.id===x.pointId);return <option key={x.id} value={x.id}>{p?.name} · {x.serial}{x.removed?' (ausgebaut)':''}</option>})}</select></label>
+      <div className="mb-3">Ablesedatum<div className="grid grid-cols-2 gap-2">
+        <input aria-label="Ablesedatum eintippen" inputMode="decimal" placeholder="TT.MM.JJJJ" value={dt} onChange={e=>{setDt(e.target.value);setV({...v,date:parseDate(e.target.value)});setErr('')}}/>
+        <input aria-label="Ablesedatum im Kalender wählen" type="date" value={v.date} onChange={e=>{setV({...v,date:e.target.value});setDt(e.target.value?de(e.target.value):'');setErr('')}}/></div>
+        {dt.trim()&&!v.date&&<p className="text-amber-800">Noch kein gültiges Datum (TT.MM.JJJJ).</p>}</div>
       <label className="block mb-3">Zählerstand {m&&'('+unitOf(data.points.find(p=>p.id===m.pointId))+')'}<input inputMode="decimal" value={v.value} onChange={set('value')}/></label>
       {w.map(t=><p key={t} className="warn">{t}</p>)}
       {lower&&m&&!m.removed&&<button className="sec w-full mb-2" onClick={async()=>{await run([['put','readings',{...r,meterId:v.meterId,date:v.date,value,status:'draft'}]]);close();goSwap(m.pointId)}}>Zählerwechsel dokumentieren</button>}
