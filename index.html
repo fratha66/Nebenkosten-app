@@ -355,10 +355,12 @@ function History({data,onEdit,onDelete}){
     return {r,m,p,prev,diff,file:data.files.find(f=>f.id===r.fileId)}});
   const now=+today().slice(0,4),years=[...new Set([...Array.from({length:now-2022},(_,i)=>2023+i),...all.filter(x=>x.r.date).map(x=>+x.r.date.slice(0,4))])].sort();
   const rows=all.filter(x=>(!pf||x.p?.id===pf)&&(!yf||!x.r.date||x.r.date.startsWith(yf))).sort((a,b)=>(newest?-1:1)*(a.r.date||'9999').localeCompare(b.r.date||'9999'));
-  const sel=p=>data.meters.filter(m=>m.pointId===p.id).map(m=>m.serial).join(', ');
+  const cmp=(a,b)=>String(a).localeCompare(String(b),'de',{numeric:true});
+  const sel=p=>data.meters.filter(m=>m.pointId===p.id).map(m=>m.serial).sort(cmp).join(', ');
+  const options=[...data.points].sort((a,b)=>cmp(a.name,b.name)||cmp(sel(a),sel(b)));
   return <section className="box"><h2>Gespeicherte Zählerstände</h2>
     <div className="grid sm:grid-cols-2 gap-3">
-      <label>Messstelle / Zähler<select value={pf} onChange={e=>setPf(e.target.value)}><option value="">Alle Messstellen</option>{data.points.map(p=><option key={p.id} value={p.id}>{p.name}{sel(p)&&` (${sel(p)})`}</option>)}</select></label>
+      <label>Messstelle / Zähler<select value={pf} onChange={e=>setPf(e.target.value)}><option value="">Alle Messstellen</option>{options.map(p=><option key={p.id} value={p.id}>{p.name}{sel(p)&&` (${sel(p)})`}</option>)}</select></label>
       <label>Jahr<select value={yf} onChange={e=>setYf(e.target.value)}><option value="">Alle Jahre</option>{years.map(y=><option key={y} value={y}>{y}</option>)}</select></label></div>
     <div className="flex flex-wrap justify-between items-center gap-2 my-3"><b>{rows.length} {rows.length===1?'Ablesung':'Ablesungen'} gefunden</b>
       <button className="sec" onClick={()=>setNewest(!newest)}>{newest?'Neueste zuerst':'Älteste zuerst'}</button></div>
